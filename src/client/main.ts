@@ -25,6 +25,7 @@ import {
   deleteWish,
   deleteWishByToken,
   fetchAdminCodes,
+  fetchAdminSession,
   fetchConfig,
   fetchHighlights,
   fetchPrivateInbox,
@@ -36,6 +37,8 @@ import {
   generateAdminCodes,
   hideReply,
   likeWish,
+  loginAdmin,
+  logoutAdmin,
   redeemCoupon,
   redeemStoreCode,
   reportReply,
@@ -62,7 +65,6 @@ const ARCHIVE_KEY = "saha_archive";
 const CODES_KEY = "saha_reply_codes";
 const VISITED_KEY = "saha_visited";
 const VIP_TOKEN_KEY = "saha_vip_token";
-const ADMIN_SECRET_KEY = "saha_admin_secret";
 const LAST_POST_KEY = "saha_last_post";
 
 type View = "home" | "name" | "write" | "mine" | "trend" | "store" | "admin" | "about" | "terms" | "privacy" | "contact" | "missing";
@@ -130,14 +132,14 @@ const state = {
   suggestedCategory: "" as WishCategory | "",
   suggestions: [] as string[],
   highlights: { pinned: [] as PublicWish[], loved: [] as PublicWish[], trending: [] as TrendName[] },
-  adminSecret: sessionStorage.getItem(ADMIN_SECRET_KEY) || "",
+  adminSecret: "",
   adminPerk: "pin" as StorePerk,
   adminCount: 10,
   adminDays: "",
   adminMaxUses: 1,
   adminCodes: [] as string[],
   adminStats: { total: 0, redeemed: 0, active: 0, revoked: 0 },
-  adminUnused: [] as Array<{ code: string; perk: StorePerk }>,
+  adminUnused: [] as Array<{ id: string; code: string; preview: string; perk: StorePerk }>,
   menuOpen: false,
   writeOpen: false,
   advancedOpen: false,
@@ -1478,7 +1480,7 @@ function renderSupportModal(): HTMLElement {
   ];
   let any = false;
   for (const [href, label] of links) {
-    if (!href) continue;
+    if (!href || !safeHref(href)) continue;
     any = true;
     const link = el("a", "", label);
     link.href = href;
@@ -1603,7 +1605,7 @@ function renderStoreCatalog(compact = false): HTMLElement {
     card.append(el("h3", "", `${product.icon} ${state.lang === "ar" ? product.nameAr : product.nameEn}`));
     card.append(el("p", "hint", state.lang === "ar" ? product.blurbAr : product.blurbEn));
     const href = perkBuyUrl(store, product.perk);
-    if (href) {
+    if (href && safeHref(href)) {
       const buy = el("a", "solid", copy.buyFromStore);
       buy.href = href;
       buy.target = "_blank";
@@ -1699,6 +1701,17 @@ function renderCategoryChip(): HTMLElement {
   return chip;
 }
 
+function safeHref(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || /^(javascript|data|vbscript):/i.test(trimmed)) return false;
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return true;
+  try {
+    return new URL(trimmed).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 function downloadText(filename: string, content: string, type: string): void {
   const blob = new Blob([content], { type });
   const url = URL.createObjectURL(blob);
@@ -1717,9 +1730,10 @@ function renderAdminPage(): HTMLElement {
   const unlock = el("button", "solid", copy.adminUnlock);
   unlock.type = "button";
   unlock.addEventListener("click", async () => {
-    sessionStorage.setItem(ADMIN_SECRET_KEY, state.adminSecret);
     try {
-      const data = await fetchAdminCodes(state.adminSecret, state.adminPerk);
+      await loginAdmin(state.adminSecret);
+      state.adminSecret = "";
+      const data = await fetchAdminCodes(state.adminPerk);
       state.adminStats = data.stats;
       state.adminUnused = data.unused;
       state.adminUnlocked = true;
@@ -1727,6 +1741,7 @@ function renderAdminPage(): HTMLElement {
       render();
     } catch (error) {
       state.adminUnlocked = false;
+      state.adminSecret = "";
       toast(errorMessage(error));
     }
   });
@@ -1734,7 +1749,20 @@ function renderAdminPage(): HTMLElement {
     page.append(secret, unlock);
     return page;
   }
-  page.append(el("p", "hint", copy.adminReady));
+  const logout = el("button", "ghost", copy.adminLogout);
+  logout.type = "button";
+  logout.addEventListener("click", async () => {
+    try {
+      await logoutAdmin();
+    } catch {
+      /* session is cleared locally either way */
+    }
+    state.adminUnlocked = false;
+    state.adminCodes = [];
+    state.adminUnused = [];
+    render();
+  });
+  page.append(el("p", "hint", copy.adminReady), logout);
   const stats = el("div", "stats");
   for (const [value, label] of [
     [state.adminStats.total, copy.statsTotal],
@@ -1764,14 +1792,14 @@ function renderAdminPage(): HTMLElement {
   generate.type = "button";
   generate.addEventListener("click", async () => {
     try {
-      const created = await generateAdminCodes(state.adminSecret, {
+      const created = await generateAdminCodes({
         perk: state.adminPerk,
         count: Math.min(100, Math.max(1, state.adminCount)),
         expiresInDays: state.adminDays ? Number(state.adminDays) : undefined,
         maxUses: state.adminMaxUses,
       });
       state.adminCodes = created.codes;
-      const data = await fetchAdminCodes(state.adminSecret, state.adminPerk);
+      const data = await fetchAdminCodes(state.adminPerk);
       state.adminStats = data.stats;
       state.adminUnused = data.unused;
       render();
@@ -1779,7 +1807,10 @@ function renderAdminPage(): HTMLElement {
       toast(errorMessage(error));
     }
   });
-  const unusedCodes = (state.adminCodes.length ? state.adminCodes : state.adminUnused.filter((item) => item.perk === state.adminPerk).map((item) => item.code));
+  const unusedCodes = state.adminCodes.length
+    ? state.adminCodes
+    : state.adminUnused.filter((item) => item.perk === state.adminPerk).map((item) => item.preview || item.code);
+  const unusedIds = state.adminUnused.filter((item) => item.perk === state.adminPerk).map((item) => item.id);
   const exportRmz = el("button", "solid", copy.exportRmz);
   exportRmz.type = "button";
   exportRmz.addEventListener("click", async () => {
@@ -1803,9 +1834,9 @@ function renderAdminPage(): HTMLElement {
   revoke.type = "button";
   revoke.addEventListener("click", async () => {
     try {
-      await revokeAdminCodes(state.adminSecret, unusedCodes);
+      await revokeAdminCodes(state.adminCodes.length ? { codes: state.adminCodes } : { ids: unusedIds });
       state.adminCodes = [];
-      const data = await fetchAdminCodes(state.adminSecret, state.adminPerk);
+      const data = await fetchAdminCodes(state.adminPerk);
       state.adminStats = data.stats;
       state.adminUnused = data.unused;
       render();
@@ -1962,12 +1993,16 @@ async function route(): Promise<void> {
       toast(errorMessage(error));
     }
     render();
-  } else if (state.view === "admin" && state.adminSecret) {
+  } else if (state.view === "admin") {
     try {
-      const data = await fetchAdminCodes(state.adminSecret, state.adminPerk);
-      state.adminStats = data.stats;
-      state.adminUnused = data.unused;
-      state.adminUnlocked = true;
+      if (await fetchAdminSession()) {
+        const data = await fetchAdminCodes(state.adminPerk);
+        state.adminStats = data.stats;
+        state.adminUnused = data.unused;
+        state.adminUnlocked = true;
+      } else {
+        state.adminUnlocked = false;
+      }
     } catch (error) {
       state.adminUnlocked = false;
       toast(errorMessage(error));

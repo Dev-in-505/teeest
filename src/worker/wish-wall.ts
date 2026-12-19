@@ -58,7 +58,18 @@ import {
   perkFromProductName,
   type StorePerk,
 } from "../shared/store";
-import { hmacSha256Hex, randomAlphabet, randomHex, randomId, sha256Hex, timingSafeEqual } from "./crypto";
+import {
+  HASH_DOMAINS,
+  domainHash,
+  domainHmac,
+  hmacSha256Hex,
+  maskStoreCode,
+  randomAlphabet,
+  randomHex,
+  randomId,
+  sha256Hex,
+  timingSafeEqual,
+} from "./crypto";
 import type { Env } from "./env";
 
 interface WishRow extends Record<string, SqlStorageValue> {
@@ -151,6 +162,8 @@ interface VipRow extends Record<string, SqlStorageValue> {
 
 interface CodeRow extends Record<string, SqlStorageValue> {
   code: string;
+  code_hash: string | null;
+  code_preview: string | null;
   perk: string;
   max_uses: number;
   used_count: number;
@@ -159,6 +172,11 @@ interface CodeRow extends Record<string, SqlStorageValue> {
   revoked: number;
   source: string;
   last_redeemed_at: number | null;
+}
+
+interface RateLimitResult {
+  ok: boolean;
+  retryAfter: number;
 }
 
 interface KvRow extends Record<string, SqlStorageValue> {
@@ -290,6 +308,7 @@ export class WishWall extends DurableObject<Env> {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
       this.migrate();
+      await this.migrateSecretsAtRest();
       await this.seedIfEmpty();
     });
   }
@@ -330,6 +349,7 @@ export class WishWall extends DurableObject<Env> {
     this.ensureColumn("wishes", "is_royal", `ALTER TABLE wishes ADD COLUMN is_royal INTEGER NOT NULL DEFAULT 0`);
     this.ensureColumn("wishes", "seal_style", `ALTER TABLE wishes ADD COLUMN seal_style TEXT`);
     this.ensureColumn("wishes", "vip_badge", `ALTER TABLE wishes ADD COLUMN vip_badge INTEGER NOT NULL DEFAULT 0`);
+    this.ensureColumn("wishes", "reply_code_hash", `ALTER TABLE wishes ADD COLUMN reply_code_hash TEXT`);
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS wish_replies (
         id TEXT PRIMARY KEY,
@@ -425,6 +445,38 @@ export class WishWall extends DurableObject<Env> {
         last_redeemed_at INTEGER
       )
     `);
+    this.ensureColumn("redeem_codes", "code_hash", `ALTER TABLE redeem_codes ADD COLUMN code_hash TEXT`);
+    this.ensureColumn("redeem_codes", "code_preview", `ALTER TABLE redeem_codes ADD COLUMN code_preview TEXT`);
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS security_audit_log (
+        id TEXT PRIMARY KEY,
+        event TEXT NOT NULL,
+        ip_hash TEXT NOT NULL,
+        detail TEXT,
+        created_at INTEGER NOT NULL
+      )
+    `);
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS rate_hits (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        bucket TEXT NOT NULL,
+        hit_at INTEGER NOT NULL
+      )
+    `);
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS auth_failures (
+        bucket TEXT NOT NULL,
+        ip_hash TEXT NOT NULL,
+        hit_at INTEGER NOT NULL
+      )
+    `);
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS admin_sessions (
+        id TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL,
+        revoked INTEGER NOT NULL DEFAULT 0
+      )
+    `);
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS webhook_events (
         request_id TEXT PRIMARY KEY,
@@ -473,13 +525,175 @@ export class WishWall extends DurableObject<Env> {
     this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_wishes_code ON wishes(reply_code)`);
     this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_replies_wish ON wish_replies(wish_id, created_at ASC)`);
     this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_private_code ON private_replies(reply_code, created_at ASC)`);
+    this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_wishes_reply_hash ON wishes(reply_code_hash)`);
+    this.ctx.storage.sql.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_redeem_hash ON redeem_codes(code_hash)`);
+    this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_rate_hits ON rate_hits(bucket, hit_at)`);
+    this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_auth_failures ON auth_failures(bucket, ip_hash, hit_at)`);
+    this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_audit_created ON security_audit_log(created_at DESC)`);
   }
 
   private ensureColumn(table: string, column: string, alterSql: string): void {
+    const allowed = new Set(["wishes", "wish_replies", "redeem_codes"]);
+    if (!allowed.has(table)) return;
     const columns = this.ctx.storage.sql.exec<ColumnRow>(`PRAGMA table_info(${table})`).toArray();
     if (!columns.some((entry) => entry.name === column)) {
       this.ctx.storage.sql.exec(alterSql);
     }
+  }
+
+  private kvGet(key: string): string | null {
+    return this.ctx.storage.sql.exec<KvRow>(`SELECT value FROM app_kv WHERE key = ?`, key).toArray()[0]?.value ?? null;
+  }
+
+  private kvSet(key: string, value: string): void {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO app_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      key,
+      value,
+    );
+  }
+
+  private pepper(): string {
+    const existing = this.kvGet("code_pepper");
+    if (existing) return existing;
+    const created = randomHex(32);
+    this.kvSet("code_pepper", created);
+    return created;
+  }
+
+  private sealSecret(): string {
+    const existing = this.kvGet("data_seal_key");
+    if (existing) return existing;
+    const created = randomHex(32);
+    this.kvSet("data_seal_key", created);
+    return created;
+  }
+
+  private async hashRedeemCode(code: string): Promise<string> {
+    return domainHmac(this.pepper(), HASH_DOMAINS.redeemCode, code);
+  }
+
+  private async hashDeleteToken(token: string): Promise<string> {
+    return domainHash(HASH_DOMAINS.deleteToken, token.toLowerCase());
+  }
+
+  private async hashReplyCode(code: string): Promise<string> {
+    return domainHash(HASH_DOMAINS.replyCode, code);
+  }
+
+  private async sealText(plain: string): Promise<string> {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const key = await crypto.subtle.importKey("raw", hexToBytes(this.sealSecret()), { name: "AES-GCM" }, false, ["encrypt"]);
+    const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(plain));
+    return `enc:v1:${bytesToB64(iv)}:${bytesToB64(new Uint8Array(cipher))}`;
+  }
+
+  private async openText(value: string | null): Promise<string | null> {
+    if (!value) return null;
+    if (!value.startsWith("enc:v1:")) return value;
+    const parts = value.split(":");
+    if (parts.length !== 4 || !parts[2] || !parts[3]) return null;
+    try {
+      const key = await crypto.subtle.importKey("raw", hexToBytes(this.sealSecret()), { name: "AES-GCM" }, false, ["decrypt"]);
+      const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: b64ToBytes(parts[2]) }, key, b64ToBytes(parts[3]));
+      return new TextDecoder().decode(plain);
+    } catch {
+      return null;
+    }
+  }
+
+  private async migrateSecretsAtRest(): Promise<void> {
+    this.pepper();
+    this.sealSecret();
+    const codes = this.ctx.storage.sql.exec<CodeRow>(`SELECT code, code_hash, code_preview, perk, max_uses, used_count, expires_at, created_at, revoked, source, last_redeemed_at FROM redeem_codes`).toArray();
+    for (const row of codes) {
+      const normalized = normalizeRedeemCode(row.code);
+      if (!normalized) continue;
+      const hash = await this.hashRedeemCode(normalized);
+      const preview = maskStoreCode(normalized);
+      this.ctx.storage.sql.exec(
+        `UPDATE redeem_codes SET code = ?, code_hash = ?, code_preview = ? WHERE code = ?`,
+        `hashed:${hash}`,
+        hash,
+        preview,
+        row.code,
+      );
+    }
+
+    const wishes = this.ctx.storage.sql.exec<{ id: string; reply_code: string | null; reply_code_hash: string | null }>(
+      `SELECT id, reply_code, reply_code_hash FROM wishes WHERE reply_code IS NOT NULL AND reply_code != ''`,
+    ).toArray();
+    for (const row of wishes) {
+      const plain = (await this.openText(row.reply_code)) ?? row.reply_code;
+      const normalized = plain ? normalizeReplyCode(plain) : null;
+      if (!normalized) continue;
+      const hash = row.reply_code_hash || (await this.hashReplyCode(normalized));
+      const sealed = row.reply_code?.startsWith("enc:v1:") ? row.reply_code : await this.sealText(normalized);
+      this.ctx.storage.sql.exec(`UPDATE wishes SET reply_code = ?, reply_code_hash = ? WHERE id = ?`, sealed, hash, row.id);
+    }
+
+    const priv = this.ctx.storage.sql.exec<{ id: string; reply_code: string }>(`SELECT id, reply_code FROM private_replies`).toArray();
+    for (const row of priv) {
+      const normalized = normalizeReplyCode(row.reply_code);
+      if (!normalized) continue;
+      this.ctx.storage.sql.exec(`UPDATE private_replies SET reply_code = ? WHERE id = ?`, await this.hashReplyCode(normalized), row.id);
+    }
+  }
+
+  audit(event: string, ipHash: string, detail?: string | null): void {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO security_audit_log (id, event, ip_hash, detail, created_at) VALUES (?, ?, ?, ?, ?)`,
+      randomId(),
+      event.slice(0, 80),
+      ipHash.slice(0, 128),
+      detail ? detail.slice(0, 160) : null,
+      Date.now(),
+    );
+  }
+
+  failureState(bucket: string, ipHash: string, max: number, windowMs: number, now = Date.now()): RateLimitResult {
+    this.ctx.storage.sql.exec(`DELETE FROM auth_failures WHERE hit_at < ?`, now - windowMs);
+    const rows = this.ctx.storage.sql
+      .exec<{ hit_at: number }>(`SELECT hit_at FROM auth_failures WHERE bucket = ? AND ip_hash = ? AND hit_at >= ? ORDER BY hit_at ASC`, bucket, ipHash, now - windowMs)
+      .toArray();
+    if (rows.length >= max) {
+      const oldest = Number(rows[0]?.hit_at) || now;
+      return { ok: false, retryAfter: Math.max(1, Math.ceil((oldest + windowMs - now) / 1000)) };
+    }
+    return { ok: true, retryAfter: Math.ceil(windowMs / 1000) };
+  }
+
+  recordFailure(bucket: string, ipHash: string, now = Date.now()): void {
+    this.ctx.storage.sql.exec(`INSERT INTO auth_failures (bucket, ip_hash, hit_at) VALUES (?, ?, ?)`, bucket, ipHash, now);
+  }
+
+  createAdminSession(id: string, expiresAt: number): void {
+    this.ctx.storage.sql.exec(`DELETE FROM admin_sessions WHERE expires_at < ? OR revoked = 1`, Date.now());
+    this.ctx.storage.sql.exec(`INSERT INTO admin_sessions (id, expires_at, revoked) VALUES (?, ?, 0)`, id, expiresAt);
+  }
+
+  adminSessionValid(id: string, now = Date.now()): boolean {
+    const row = this.ctx.storage.sql
+      .exec<{ expires_at: number; revoked: number }>(`SELECT expires_at, revoked FROM admin_sessions WHERE id = ?`, id)
+      .toArray()[0];
+    return Boolean(row && !row.revoked && Number(row.expires_at) > now);
+  }
+
+  revokeAdminSession(id: string): void {
+    this.ctx.storage.sql.exec(`UPDATE admin_sessions SET revoked = 1 WHERE id = ?`, id);
+  }
+
+  slidingRateLimit(bucket: string, max: number, windowMs: number, now = Date.now()): RateLimitResult {
+    this.ctx.storage.sql.exec(`DELETE FROM rate_hits WHERE hit_at < ?`, now - Math.max(windowMs, 24 * 60 * 60_000));
+    const rows = this.ctx.storage.sql
+      .exec<{ hit_at: number }>(`SELECT hit_at FROM rate_hits WHERE bucket = ? AND hit_at >= ? ORDER BY hit_at ASC`, bucket, now - windowMs)
+      .toArray();
+    if (rows.length >= max) {
+      const oldest = Number(rows[0]?.hit_at) || now;
+      return { ok: false, retryAfter: Math.max(1, Math.ceil((oldest + windowMs - now) / 1000)) };
+    }
+    this.ctx.storage.sql.exec(`INSERT INTO rate_hits (bucket, hit_at) VALUES (?, ?)`, bucket, now);
+    return { ok: true, retryAfter: Math.max(1, Math.ceil(windowMs / 1000)) };
   }
 
   private async seedIfEmpty(): Promise<void> {
@@ -487,7 +701,7 @@ export class WishWall extends DurableObject<Env> {
     if (count > 0) return;
     const now = Date.now();
     for (const [index, starter] of STARTER_WISHES.entries()) {
-      const tokenHash = await sha256Hex(randomHex(32));
+      const tokenHash = await this.hashDeleteToken(randomHex(32));
       this.ctx.storage.sql.exec(
         `INSERT INTO wishes (id, text, author_name, is_anonymous, category, theme, likes, created_at, delete_token_hash, recipient_name)
          VALUES (?, ?, NULL, 1, ?, ?, ?, ?, ?, ?)`,
@@ -503,20 +717,8 @@ export class WishWall extends DurableObject<Env> {
     }
   }
 
-  rateLimit(key: string, max: number, windowMs: number, now = Date.now()): boolean {
-    const row = this.ctx.storage.sql.exec<RateRow>(`SELECT count, reset_at FROM rate_limits WHERE key = ?`, key).toArray()[0];
-    if (!row || now >= row.reset_at) {
-      this.ctx.storage.sql.exec(
-        `INSERT INTO rate_limits (key, count, reset_at) VALUES (?, 1, ?)
-         ON CONFLICT(key) DO UPDATE SET count = 1, reset_at = excluded.reset_at`,
-        key,
-        now + windowMs,
-      );
-      return true;
-    }
-    if (row.count >= max) return false;
-    this.ctx.storage.sql.exec(`UPDATE rate_limits SET count = count + 1 WHERE key = ?`, key);
-    return true;
+  rateLimit(key: string, max: number, windowMs: number, now = Date.now()): RateLimitResult {
+    return this.slidingRateLimit(key, max, windowMs, now);
   }
 
   stats(): { total: number; totalLikes: number; todayCount: number } {
@@ -528,7 +730,7 @@ export class WishWall extends DurableObject<Env> {
     return { total, totalLikes, todayCount };
   }
 
-  list(input: {
+  async list(input: {
     q?: unknown;
     category?: unknown;
     sort?: unknown;
@@ -537,7 +739,7 @@ export class WishWall extends DurableObject<Env> {
     name?: unknown;
     handle?: unknown;
     platform?: unknown;
-  }): WishListResult {
+  }): Promise<WishListResult> {
     const q = sanitizeSearchQuery(input.q);
     const category = sanitizeCategory(input.category);
     const sort: WishSort = sanitizeSort(input.sort);
@@ -552,23 +754,37 @@ export class WishWall extends DurableObject<Env> {
       .exec<WishRow>(`${WISH_SELECT} ${where} ORDER BY ${order} LIMIT ? OFFSET ?`, ...params, now, limit, offset)
       .toArray();
     const suggestions = filteredTotal === 0 && q ? this.searchSuggestions(q) : [];
-    return { ...this.stats(), filteredTotal, wishes: rows.map(asWish), suggestions };
+    return { ...this.stats(), filteredTotal, wishes: await Promise.all(rows.map((row) => this.presentWish(row))), suggestions };
   }
 
-  getWish(id: string): PublicWish | null {
-    const row = this.ctx.storage.sql.exec<WishRow>(`${WISH_SELECT} WHERE w.id = ?`, id).toArray()[0];
-    return row ? asWish(row) : null;
+  private getWishRow(id: string): WishRow | null {
+    return this.ctx.storage.sql.exec<WishRow>(`${WISH_SELECT} WHERE w.id = ?`, id).toArray()[0] ?? null;
   }
 
-  randomWish(excludeId?: string | null): PublicWish | null {
+  private wishExists(id: string): boolean {
+    return Boolean(this.getWishRow(id));
+  }
+
+  async getWish(id: string): Promise<PublicWish | null> {
+    const row = this.getWishRow(id);
+    return row ? this.presentWish(row) : null;
+  }
+
+  async randomWish(excludeId?: string | null): Promise<PublicWish | null> {
     if (excludeId) {
       const row = this.ctx.storage.sql
         .exec<WishRow>(`${WISH_SELECT} WHERE w.id != ? AND IFNULL(w.hidden, 0) = 0 ORDER BY RANDOM() LIMIT 1`, excludeId)
         .toArray()[0];
-      if (row) return asWish(row);
+      if (row) return this.presentWish(row);
     }
     const row = this.ctx.storage.sql.exec<WishRow>(`${WISH_SELECT} WHERE IFNULL(w.hidden, 0) = 0 ORDER BY RANDOM() LIMIT 1`).toArray()[0];
-    return row ? asWish(row) : null;
+    return row ? this.presentWish(row) : null;
+  }
+
+  private async presentWish(row: WishRow): Promise<PublicWish> {
+    const wish = asWish(row);
+    wish.replyCode = await this.openText(row.reply_code);
+    return wish;
   }
 
   async createWish(input: {
@@ -641,18 +857,20 @@ export class WishWall extends DurableObject<Env> {
 
     const id = randomId();
     const deleteToken = randomHex(32);
-    const deleteTokenHash = await sha256Hex(deleteToken);
+    const deleteTokenHash = await this.hashDeleteToken(deleteToken);
     const createdAt = Date.now();
-    const replyCode = input.withReplyCode === true || input.withReplyCode === "true" || input.withReplyCode === 1 ? this.uniqueReplyCode() : null;
-    const deviceHash = typeof input.deviceId === "string" && input.deviceId ? await sha256Hex(input.deviceId) : null;
+    const replyCode = input.withReplyCode === true || input.withReplyCode === "true" || input.withReplyCode === 1 ? await this.uniqueReplyCode() : null;
+    const replyCodeHash = replyCode ? await this.hashReplyCode(replyCode) : null;
+    const sealedReplyCode = replyCode ? await this.sealText(replyCode) : null;
+    const deviceHash = typeof input.deviceId === "string" && input.deviceId ? await domainHash(HASH_DOMAINS.deviceId, input.deviceId) : null;
 
     this.ctx.storage.sql.exec(
       `INSERT INTO wishes (
         id, text, author_name, is_anonymous, category, theme, likes, created_at, delete_token_hash,
         recipient_name, recipient_handle, recipient_platform, reply_code, hint_unlock, hint_available_at,
         hint_handle_hash, hint_name_hash, hint_phone_hash, hint_handle, hint_name, hint_phone,
-        quiz_question, quiz_answer_hash, hidden, device_hash, vip_badge
-      ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+        quiz_question, quiz_answer_hash, hidden, device_hash, vip_badge, reply_code_hash
+      ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
       id,
       text,
       authorName,
@@ -664,7 +882,7 @@ export class WishWall extends DurableObject<Env> {
       recipientName,
       recipientHandle,
       recipientPlatform,
-      replyCode,
+      sealedReplyCode,
       hintUnlock,
       hintAvailableAt,
       hintHandle ? await sha256Hex(normalizeGuess(hintHandle)) : null,
@@ -677,16 +895,16 @@ export class WishWall extends DurableObject<Env> {
       quizAnswer ? await sha256Hex(normalizeGuess(quizAnswer)) : null,
       deviceHash,
       vipPass ? 1 : 0,
+      replyCodeHash,
     );
     this.rememberPost(fingerprint, actorKey);
-    const wish = this.getWish(id);
+    const wish = await this.getWish(id);
     if (!wish) return { ok: false, error: "create_failed" };
     return { ok: true, wish, deleteToken, total: this.stats().total };
   }
 
   likeWish(id: string, likerKey: string): { ok: true; id: string; likes: number } | { ok: false; error: string } {
-    const wish = this.getWish(id);
-    if (!wish) return { ok: false, error: "not_found" };
+    if (!this.wishExists(id)) return { ok: false, error: "not_found" };
     const existing = this.ctx.storage.sql
       .exec<CountRow>(`SELECT COUNT(*) AS n FROM wish_likes WHERE wish_id = ? AND liker_key = ?`, id, likerKey)
       .one().n;
@@ -711,14 +929,17 @@ export class WishWall extends DurableObject<Env> {
 
   async deleteWishByToken(token: unknown): Promise<{ ok: true; id: string; total: number } | { ok: false; error: string }> {
     if (typeof token !== "string" || !/^[a-f0-9]{64}$/i.test(token)) return { ok: false, error: "forbidden" };
-    const hash = await sha256Hex(token.toLowerCase());
-    const row = this.ctx.storage.sql.exec<WishRow>(`${WISH_SELECT} WHERE w.delete_token_hash = ?`, hash).toArray()[0];
+    const modern = await this.hashDeleteToken(token);
+    const legacy = await sha256Hex(token.toLowerCase());
+    const row =
+      this.ctx.storage.sql.exec<WishRow>(`${WISH_SELECT} WHERE w.delete_token_hash = ?`, modern).toArray()[0] ??
+      this.ctx.storage.sql.exec<WishRow>(`${WISH_SELECT} WHERE w.delete_token_hash = ?`, legacy).toArray()[0];
     if (!row) return { ok: false, error: "not_found" };
     return this.deleteWish(row.id, token);
   }
 
   listReplies(wishId: string): PublicReply[] | null {
-    if (!this.getWish(wishId)) return null;
+    if (!this.wishExists(wishId)) return null;
     return this.ctx.storage.sql
       .exec<ReplyRow>(
         `SELECT id, wish_id, text, author_name, is_anonymous, delete_token_hash, created_at, IFNULL(hidden, 0) AS hidden
@@ -733,7 +954,7 @@ export class WishWall extends DurableObject<Env> {
     wishId: string,
     input: { text: unknown; authorName?: unknown; isAnonymous?: unknown },
   ): Promise<{ ok: true; reply: PublicReply; deleteToken: string; replyCount: number } | { ok: false; error: string }> {
-    if (!this.getWish(wishId)) return { ok: false, error: "not_found" };
+    if (!this.wishExists(wishId)) return { ok: false, error: "not_found" };
     const text = sanitizeReplyText(input.text);
     if (!text) return { ok: false, error: "bad_text" };
     const isAnonymous = input.isAnonymous !== false && input.isAnonymous !== 0 && input.isAnonymous !== "false";
@@ -743,7 +964,7 @@ export class WishWall extends DurableObject<Env> {
     }
     const id = randomId();
     const deleteToken = randomHex(32);
-    const deleteTokenHash = await sha256Hex(deleteToken);
+    const deleteTokenHash = await this.hashDeleteToken(deleteToken);
     this.ctx.storage.sql.exec(
       `INSERT INTO wish_replies (id, wish_id, text, author_name, is_anonymous, delete_token_hash, created_at, hidden)
        VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
@@ -810,7 +1031,10 @@ export class WishWall extends DurableObject<Env> {
   ): Promise<{ ok: true; reply: PrivateReply; deleteToken: string } | { ok: false; error: string }> {
     const code = normalizeReplyCode(codeRaw);
     if (!code) return { ok: false, error: "bad_code" };
-    const wish = this.ctx.storage.sql.exec<WishRow>(`${WISH_SELECT} WHERE w.reply_code = ?`, code).toArray()[0];
+    const codeHash = await this.hashReplyCode(code);
+    const wish =
+      this.ctx.storage.sql.exec<WishRow>(`${WISH_SELECT} WHERE w.reply_code_hash = ?`, codeHash).toArray()[0] ??
+      this.ctx.storage.sql.exec<WishRow>(`${WISH_SELECT} WHERE w.reply_code = ?`, code).toArray()[0];
     if (!wish) return { ok: false, error: "not_found" };
     const text = sanitizeReplyText(textRaw);
     if (!text) return { ok: false, error: "bad_text" };
@@ -820,10 +1044,10 @@ export class WishWall extends DurableObject<Env> {
       `INSERT INTO private_replies (id, wish_id, reply_code, text, created_at, delete_token_hash) VALUES (?, ?, ?, ?, ?, ?)`,
       id,
       wish.id,
-      code,
+      codeHash,
       text,
       Date.now(),
-      await sha256Hex(deleteToken),
+      await this.hashDeleteToken(deleteToken),
     );
     return {
       ok: true,
@@ -832,21 +1056,25 @@ export class WishWall extends DurableObject<Env> {
     };
   }
 
-  listPrivateReplies(codeRaw: unknown): PrivateReply[] | null {
+  async listPrivateReplies(codeRaw: unknown): Promise<PrivateReply[] | null> {
     const code = normalizeReplyCode(codeRaw);
     if (!code) return null;
-    const wish = this.ctx.storage.sql.exec<CountRow>(`SELECT COUNT(*) AS n FROM wishes WHERE reply_code = ?`, code).one().n;
+    const codeHash = await this.hashReplyCode(code);
+    const wish =
+      this.ctx.storage.sql.exec<CountRow>(`SELECT COUNT(*) AS n FROM wishes WHERE reply_code_hash = ?`, codeHash).one().n ||
+      this.ctx.storage.sql.exec<CountRow>(`SELECT COUNT(*) AS n FROM wishes WHERE reply_code = ?`, code).one().n;
     if (!wish) return null;
     return this.ctx.storage.sql
       .exec<PrivateReplyRow>(
-        `SELECT id, wish_id, reply_code, text, created_at, delete_token_hash FROM private_replies WHERE reply_code = ? ORDER BY created_at ASC`,
+        `SELECT id, wish_id, reply_code, text, created_at, delete_token_hash FROM private_replies WHERE reply_code = ? OR reply_code = ? ORDER BY created_at ASC`,
+        codeHash,
         code,
       )
       .toArray()
       .map((row) => ({
         id: row.id,
         wishId: row.wish_id,
-        replyCode: row.reply_code,
+        replyCode: code,
         text: row.text,
         createdAt: Number(row.created_at) || 0,
       }));
@@ -892,7 +1120,7 @@ export class WishWall extends DurableObject<Env> {
   }
 
   report(targetType: "wish" | "reply", targetId: string, reasonRaw: unknown): { ok: true } | { ok: false; error: string } {
-    if (targetType === "wish" && !this.getWish(targetId)) return { ok: false, error: "not_found" };
+    if (targetType === "wish" && !this.wishExists(targetId)) return { ok: false, error: "not_found" };
     if (targetType === "reply") {
       const exists = this.ctx.storage.sql.exec<CountRow>(`SELECT COUNT(*) AS n FROM wish_replies WHERE id = ?`, targetId).one().n;
       if (!exists) return { ok: false, error: "not_found" };
@@ -1019,10 +1247,13 @@ export class WishWall extends DurableObject<Env> {
     };
   }
 
-  private uniqueReplyCode(): string {
+  private async uniqueReplyCode(): Promise<string> {
     for (let i = 0; i < 12; i++) {
       const code = makeReplyCode(() => crypto.getRandomValues(new Uint32Array(1))[0]! / 2 ** 32);
-      const exists = this.ctx.storage.sql.exec<CountRow>(`SELECT COUNT(*) AS n FROM wishes WHERE reply_code = ?`, code).one().n;
+      const hash = await this.hashReplyCode(code);
+      const exists =
+        this.ctx.storage.sql.exec<CountRow>(`SELECT COUNT(*) AS n FROM wishes WHERE reply_code_hash = ?`, hash).one().n ||
+        this.ctx.storage.sql.exec<CountRow>(`SELECT COUNT(*) AS n FROM wishes WHERE reply_code = ?`, code).one().n;
       if (!exists) return code;
     }
     return makeReplyCode();
@@ -1030,8 +1261,9 @@ export class WishWall extends DurableObject<Env> {
 
   private async tokenMatches(token: unknown, expectedHash: string): Promise<boolean> {
     if (typeof token !== "string" || !/^[a-f0-9]{64}$/i.test(token)) return false;
-    const actual = await sha256Hex(token.toLowerCase());
-    return timingSafeEqual(actual, expectedHash);
+    const modern = await this.hashDeleteToken(token);
+    const legacy = await sha256Hex(token.toLowerCase());
+    return timingSafeEqual(modern, expectedHash) || timingSafeEqual(legacy, expectedHash);
   }
 
   private filters(
@@ -1107,33 +1339,35 @@ export class WishWall extends DurableObject<Env> {
     );
   }
 
-  highlights(): { pinned: PublicWish[]; loved: PublicWish[]; trending: TrendName[] } {
+  async highlights(): Promise<{ pinned: PublicWish[]; loved: PublicWish[]; trending: TrendName[] }> {
     const now = Date.now();
-    const pinned = this.ctx.storage.sql
+    const pinnedRows = this.ctx.storage.sql
       .exec<WishRow>(
         `${WISH_SELECT} WHERE IFNULL(w.hidden, 0) = 0 AND IFNULL(w.is_pinned, 0) = 1 AND (w.pinned_until IS NULL OR w.pinned_until > ?)
          ORDER BY w.pinned_until DESC, w.created_at DESC LIMIT 6`,
         now,
       )
-      .toArray()
-      .map(asWish);
-    const loved = this.ctx.storage.sql
+      .toArray();
+    const lovedRows = this.ctx.storage.sql
       .exec<WishRow>(
         `${WISH_SELECT} WHERE IFNULL(w.hidden, 0) = 0 ORDER BY w.likes DESC, w.created_at DESC LIMIT 6`,
       )
-      .toArray()
-      .map(asWish);
-    return { pinned, loved, trending: this.trend().names.slice(0, 8) };
+      .toArray();
+    return {
+      pinned: await Promise.all(pinnedRows.map((row) => this.presentWish(row))),
+      loved: await Promise.all(lovedRows.map((row) => this.presentWish(row))),
+      trending: this.trend().names.slice(0, 8),
+    };
   }
 
-  generateCodes(input: {
+  async generateCodes(input: {
     perk?: unknown;
     count?: unknown;
     expiresAt?: unknown;
     expiresInDays?: unknown;
     maxUses?: unknown;
     source?: string;
-  }): { ok: true; perk: StorePerk; codes: string[]; expiresAt: number | null } | { ok: false; error: string } {
+  }): Promise<{ ok: true; perk: StorePerk; codes: string[]; expiresAt: number | null } | { ok: false; error: string }> {
     if (!isStorePerk(input.perk)) return { ok: false, error: "bad_perk" };
     const countRaw = typeof input.count === "number" ? input.count : typeof input.count === "string" ? Number(input.count) : 1;
     const count = Math.floor(countRaw);
@@ -1148,11 +1382,14 @@ export class WishWall extends DurableObject<Env> {
     const codes: string[] = [];
     const now = Date.now();
     for (let i = 0; i < count; i++) {
-      const code = this.uniqueStoreCode(input.perk);
+      const code = await this.uniqueStoreCode(input.perk);
+      const hash = await this.hashRedeemCode(code);
       this.ctx.storage.sql.exec(
-        `INSERT INTO redeem_codes (code, perk, max_uses, used_count, expires_at, created_at, revoked, source)
-         VALUES (?, ?, ?, 0, ?, ?, 0, ?)`,
-        code,
+        `INSERT INTO redeem_codes (code, code_hash, code_preview, perk, max_uses, used_count, expires_at, created_at, revoked, source)
+         VALUES (?, ?, ?, ?, ?, 0, ?, ?, 0, ?)`,
+        `hashed:${hash}`,
+        hash,
+        maskStoreCode(code),
         input.perk,
         maxUses,
         expiresAt,
@@ -1166,7 +1403,7 @@ export class WishWall extends DurableObject<Env> {
 
   listCodes(perkRaw?: unknown): {
     stats: { total: number; redeemed: number; active: number; revoked: number };
-    unused: Array<{ code: string; perk: StorePerk; expiresAt: number | null; maxUses: number; usedCount: number }>;
+    unused: Array<{ id: string; code: string; preview: string; perk: StorePerk; expiresAt: number | null; maxUses: number; usedCount: number }>;
   } {
     const perk = isStorePerk(perkRaw) ? perkRaw : null;
     const where = perk ? `WHERE perk = ?` : "";
@@ -1188,7 +1425,7 @@ export class WishWall extends DurableObject<Env> {
       .one().n;
     const unused = this.ctx.storage.sql
       .exec<CodeRow>(
-        `SELECT code, perk, max_uses, used_count, expires_at, created_at, revoked, source, last_redeemed_at
+        `SELECT code, code_hash, code_preview, perk, max_uses, used_count, expires_at, created_at, revoked, source, last_redeemed_at
          FROM redeem_codes
          ${where ? `${where} AND` : "WHERE"} revoked = 0 AND used_count < max_uses AND (expires_at IS NULL OR expires_at > ?)
          ORDER BY created_at DESC LIMIT 500`,
@@ -1197,24 +1434,44 @@ export class WishWall extends DurableObject<Env> {
       )
       .toArray()
       .filter((row) => isStorePerk(row.perk))
-      .map((row) => ({
-        code: row.code,
-        perk: row.perk as StorePerk,
-        expiresAt: row.expires_at ? Number(row.expires_at) : null,
-        maxUses: Number(row.max_uses) || 1,
-        usedCount: Number(row.used_count) || 0,
-      }));
+      .map((row) => {
+        const preview = row.code_preview || maskStoreCode(normalizeRedeemCode(row.code) || "") || "MKT-••••";
+        return {
+          id: row.code_hash || row.code,
+          code: preview,
+          preview,
+          perk: row.perk as StorePerk,
+          expiresAt: row.expires_at ? Number(row.expires_at) : null,
+          maxUses: Number(row.max_uses) || 1,
+          usedCount: Number(row.used_count) || 0,
+        };
+      });
     return { stats: { total, redeemed, active, revoked }, unused };
   }
 
-  revokeCodes(codesRaw: unknown): { ok: true; revoked: number } | { ok: false; error: string } {
-    const list = Array.isArray(codesRaw) ? codesRaw : [];
+  async revokeCodes(input: unknown): Promise<{ ok: true; revoked: number } | { ok: false; error: string }> {
+    const payload = input && typeof input === "object" && !Array.isArray(input) ? (input as { codes?: unknown; ids?: unknown }) : { codes: input };
+    const codes = Array.isArray(payload.codes) ? payload.codes : Array.isArray(input) ? input : [];
+    const ids = Array.isArray(payload.ids) ? payload.ids : [];
     let revoked = 0;
-    for (const item of list.slice(0, 200)) {
+    for (const item of codes.slice(0, 200)) {
       const code = normalizeRedeemCode(item);
       if (!code) continue;
-      this.ctx.storage.sql.exec(`UPDATE redeem_codes SET revoked = 1 WHERE code = ? AND used_count = 0 AND revoked = 0`, code);
-      revoked += 1;
+      const hash = await this.hashRedeemCode(code);
+      const result = this.ctx.storage.sql.exec(
+        `UPDATE redeem_codes SET revoked = 1 WHERE (code_hash = ? OR code = ?) AND used_count = 0 AND revoked = 0`,
+        hash,
+        code,
+      );
+      revoked += result.rowsWritten;
+    }
+    for (const item of ids.slice(0, 200)) {
+      if (typeof item !== "string" || !/^[a-f0-9]{64}$/i.test(item)) continue;
+      const result = this.ctx.storage.sql.exec(
+        `UPDATE redeem_codes SET revoked = 1 WHERE code_hash = ? AND used_count = 0 AND revoked = 0`,
+        item.toLowerCase(),
+      );
+      revoked += result.rowsWritten;
     }
     return { ok: true, revoked };
   }
@@ -1231,8 +1488,13 @@ export class WishWall extends DurableObject<Env> {
     if (!code) return { ok: false, error: "bad_code" };
     const wishId = typeof input.wishId === "string" ? input.wishId : "";
     const preparedVip = perkFromCode(code) === "vip" ? await this.issueVipPass() : null;
-    const result = this.ctx.storage.transactionSync(() => this.consumeCode(code, wishId, preparedVip));
-    return result;
+    const hash = await this.hashRedeemCode(code);
+    const result = this.ctx.storage.transactionSync(() => this.consumeCode(hash, code, wishId, preparedVip));
+    if (!result.ok) return result;
+    return {
+      ...result,
+      wish: result.wishId ? (await this.getWish(result.wishId)) ?? undefined : undefined,
+    };
   }
 
   async handleStoreWebhook(input: {
@@ -1273,7 +1535,7 @@ export class WishWall extends DurableObject<Env> {
       return ignored;
     }
 
-    const minted = this.fulfillWebhookOrder(input.body, data, statusCode);
+    const minted = await this.fulfillWebhookOrder(input.body, data, statusCode);
     if (!minted.ok) return minted;
     if (requestId) this.rememberWebhook(requestId, orderId, minted);
     if (orderId && minted.code) {
@@ -1315,7 +1577,7 @@ export class WishWall extends DurableObject<Env> {
     const pass = await this.readVipPass(input.vipToken);
     if (!pass) return { ok: false, error: "vip_required" };
     const wishId = typeof input.wishId === "string" ? input.wishId : "";
-    if (!this.getWish(wishId)) return { ok: false, error: "not_found" };
+    if (!this.wishExists(wishId)) return { ok: false, error: "not_found" };
     const action = input.action === "royal" || input.action === "seal" || input.action === "pin" ? input.action : "pin";
     if (action === "pin") {
       if (Number(pass.pins_remaining) <= 0) return { ok: false, error: "no_pins" };
@@ -1324,37 +1586,48 @@ export class WishWall extends DurableObject<Env> {
     } else {
       this.applyPerkToWish(action, wishId);
     }
-    const wish = this.getWish(wishId);
+    const wish = await this.getWish(wishId);
     if (!wish) return { ok: false, error: "not_found" };
     const pins = this.ctx.storage.sql.exec<CountRow>(`SELECT pins_remaining AS n FROM vip_passes WHERE token_hash = ?`, pass.token_hash).one().n;
     return { ok: true, wish, pinsRemaining: pins };
   }
 
   private consumeCode(
-    code: string,
+    hash: string,
+    plaintext: string,
     wishId: string,
     preparedVip: { token: string; hash: string } | null,
   ):
-    | { ok: true; perk: StorePerk; wish?: PublicWish; vipToken?: string; pinsRemaining?: number; message: string }
+    | { ok: true; perk: StorePerk; wishId?: string; vipToken?: string; pinsRemaining?: number; message: string }
     | { ok: false; error: string } {
-    const row = this.ctx.storage.sql
-      .exec<CodeRow>(
-        `SELECT code, perk, max_uses, used_count, expires_at, created_at, revoked, source, last_redeemed_at FROM redeem_codes WHERE code = ?`,
-        code,
-      )
-      .toArray()[0];
+    const row =
+      this.ctx.storage.sql
+        .exec<CodeRow>(
+          `SELECT code, code_hash, code_preview, perk, max_uses, used_count, expires_at, created_at, revoked, source, last_redeemed_at FROM redeem_codes WHERE code_hash = ?`,
+          hash,
+        )
+        .toArray()[0] ??
+      this.ctx.storage.sql
+        .exec<CodeRow>(
+          `SELECT code, code_hash, code_preview, perk, max_uses, used_count, expires_at, created_at, revoked, source, last_redeemed_at FROM redeem_codes WHERE code = ?`,
+          plaintext,
+        )
+        .toArray()[0];
     if (!row || !isStorePerk(row.perk)) return { ok: false, error: "invalid_code" };
     if (row.revoked) return { ok: false, error: "revoked" };
     if (row.expires_at && Number(row.expires_at) < Date.now()) return { ok: false, error: "expired" };
     if (Number(row.used_count) >= Number(row.max_uses)) return { ok: false, error: "used" };
-    if (needsWishId(row.perk) && !this.getWish(wishId)) return { ok: false, error: "wish_required" };
+    if (needsWishId(row.perk) && !this.wishExists(wishId)) return { ok: false, error: "wish_required" };
 
     this.ctx.storage.sql.exec(
-      `UPDATE redeem_codes SET used_count = used_count + 1, last_redeemed_at = ? WHERE code = ? AND used_count < max_uses AND revoked = 0`,
+      `UPDATE redeem_codes SET used_count = used_count + 1, last_redeemed_at = ? WHERE (code_hash = ? OR code = ?) AND used_count < max_uses AND revoked = 0`,
       Date.now(),
-      code,
+      hash,
+      plaintext,
     );
-    const updated = this.ctx.storage.sql.exec<CodeRow>(`SELECT used_count, max_uses FROM redeem_codes WHERE code = ?`, code).one();
+    const updated = this.ctx.storage.sql
+      .exec<CodeRow>(`SELECT used_count, max_uses FROM redeem_codes WHERE code_hash = ? OR code = ?`, hash, plaintext)
+      .one();
     if (Number(updated.used_count) > Number(updated.max_uses)) return { ok: false, error: "used" };
 
     if (row.perk === "vip") {
@@ -1367,22 +1640,21 @@ export class WishWall extends DurableObject<Env> {
         now,
         now + VIP_PASS_TTL_MS,
       );
-      if (wishId && this.getWish(wishId)) this.applyPerkToWish("royal", wishId);
+      if (wishId && this.wishExists(wishId)) this.applyPerkToWish("royal", wishId);
       return {
         ok: true,
         perk: "vip",
         vipToken: preparedVip.token,
         pinsRemaining: VIP_PIN_ALLOWANCE,
-        wish: wishId ? this.getWish(wishId) ?? undefined : undefined,
+        wishId: wishId && this.wishExists(wishId) ? wishId : undefined,
         message: "تم تفعيل باقة VIP على هذا الجهاز.",
       };
     }
 
     this.applyPerkToWish(row.perk, wishId);
-    const wish = this.getWish(wishId) ?? undefined;
     const message =
       row.perk === "pin" ? "تم تثبيت الرسالة أعلى الجدار لمدة 7 أيام." : row.perk === "royal" ? "أصبحت الرسالة بطاقة ملكية فاخرة." : "تم تفعيل الختم الشمعي والإطار الخاص.";
-    return { ok: true, perk: row.perk, wish, message };
+    return { ok: true, perk: row.perk, wishId, message };
   }
 
   private applyPerkToWish(perk: StorePerk, wishId: string): void {
@@ -1395,13 +1667,14 @@ export class WishWall extends DurableObject<Env> {
     }
   }
 
-  private fulfillWebhookOrder(
+  private async fulfillWebhookOrder(
     body: Record<string, unknown>,
     data: Record<string, unknown>,
     statusCode: number | null,
-  ):
+  ): Promise<
     | { ok: true; code: string; perk: StorePerk; expiresAt: number | null; codes: Array<{ code: string; perk: StorePerk; expiresAt: number | null }> }
-    | { ok: false; error: string } {
+    | { ok: false; error: string }
+  > {
     const delivered: Array<{ code: string; perk: StorePerk; expiresAt: number | null }> = [];
     const items = Array.isArray(data.items) ? data.items : [];
     for (const item of items) {
@@ -1413,14 +1686,17 @@ export class WishWall extends DurableObject<Env> {
         const raw = isPlainRecord(entry) ? entry.code : entry;
         const normalized = normalizeRedeemCode(raw);
         if (!normalized) continue;
-        const known = this.ctx.storage.sql.exec<CodeRow>(`SELECT code, perk, expires_at FROM redeem_codes WHERE code = ?`, normalized).toArray()[0];
+        const hash = await this.hashRedeemCode(normalized);
+        const known =
+          this.ctx.storage.sql.exec<CodeRow>(`SELECT code, perk, expires_at FROM redeem_codes WHERE code_hash = ?`, hash).toArray()[0] ??
+          this.ctx.storage.sql.exec<CodeRow>(`SELECT code, perk, expires_at FROM redeem_codes WHERE code = ?`, normalized).toArray()[0];
         if (known && isStorePerk(known.perk)) {
-          delivered.push({ code: known.code, perk: known.perk, expiresAt: known.expires_at ? Number(known.expires_at) : null });
+          delivered.push({ code: normalized, perk: known.perk, expiresAt: known.expires_at ? Number(known.expires_at) : null });
         }
       }
       if (codes.length === 0 && perk && (statusCode == null || statusCode === 4 || statusCode === 3)) {
         const quantity = Math.min(10, Math.max(1, Number(item.quantity) || 1));
-        const generated = this.generateCodes({ perk, count: quantity, source: "webhook" });
+        const generated = await this.generateCodes({ perk, count: quantity, source: "webhook" });
         if (generated.ok) {
           for (const code of generated.codes) delivered.push({ code, perk, expiresAt: generated.expiresAt });
         }
@@ -1430,7 +1706,7 @@ export class WishWall extends DurableObject<Env> {
     if (!delivered.length) {
       const perk = perkFromProductName(body.perk) ?? perkFromProductName(body.product) ?? perkFromProductName(body.sku);
       if (!perk) return { ok: false, error: "bad_perk" };
-      const generated = this.generateCodes({ perk, count: 1, source: "webhook" });
+      const generated = await this.generateCodes({ perk, count: 1, source: "webhook" });
       if (!generated.ok) return generated;
       delivered.push({ code: generated.codes[0]!, perk, expiresAt: generated.expiresAt });
     }
@@ -1450,10 +1726,13 @@ export class WishWall extends DurableObject<Env> {
     );
   }
 
-  private uniqueStoreCode(perk: StorePerk): string {
+  private async uniqueStoreCode(perk: StorePerk): Promise<string> {
     for (let i = 0; i < 16; i++) {
       const code = formatStoreCode(perk, randomAlphabet(8, STORE_CODE_ALPHABET));
-      const exists = this.ctx.storage.sql.exec<CountRow>(`SELECT COUNT(*) AS n FROM redeem_codes WHERE code = ?`, code).one().n;
+      const hash = await this.hashRedeemCode(code);
+      const exists =
+        this.ctx.storage.sql.exec<CountRow>(`SELECT COUNT(*) AS n FROM redeem_codes WHERE code_hash = ?`, hash).one().n ||
+        this.ctx.storage.sql.exec<CountRow>(`SELECT COUNT(*) AS n FROM redeem_codes WHERE code = ?`, code).one().n;
       if (!exists) return code;
     }
     return formatStoreCode(perk, randomAlphabet(8, STORE_CODE_ALPHABET));
@@ -1473,6 +1752,26 @@ export class WishWall extends DurableObject<Env> {
     const token = `${payload}.${signature}`;
     return { token, hash: await sha256Hex(token) };
   }
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  const clean = hex.length % 2 === 0 ? hex : `0${hex}`;
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+function bytesToB64(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+function b64ToBytes(value: string): Uint8Array {
+  const binary = atob(value);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {

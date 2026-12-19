@@ -42,6 +42,11 @@ describe("security headers and config", () => {
     expect(health.headers.get("content-security-policy")).toContain("default-src 'self'");
     expect(health.headers.get("permissions-policy")).toContain("microphone=()");
     expect(health.headers.get("strict-transport-security")).toContain("max-age=31536000");
+    expect(health.headers.get("strict-transport-security")).toContain("preload");
+    expect(health.headers.get("cross-origin-opener-policy")).toBe("same-origin");
+    expect(health.headers.get("cross-origin-resource-policy")).toBe("same-origin");
+    expect(health.headers.get("cache-control")).toBe("no-store, max-age=0");
+    expect(health.headers.get("content-security-policy")).not.toContain("unsafe-eval");
     const body = (await health.json()) as { version: string; app: string; service: string };
     expect(body.version).toBe("3.0.0");
     expect(body.app).toBe("wishes-wall");

@@ -99,15 +99,18 @@ describe("security helpers", () => {
     expect(secured.headers.get("x-frame-options")).toBe("DENY");
     expect(secured.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin");
     expect(secured.headers.get("strict-transport-security")).toContain("max-age=31536000");
+    expect(secured.headers.get("strict-transport-security")).toContain("preload");
     expect(secured.headers.get("content-security-policy")).toContain("frame-ancestors 'none'");
+    expect(secured.headers.get("content-security-policy")).not.toContain("unsafe-eval");
+    expect(secured.headers.get("cross-origin-resource-policy")).toBe("same-origin");
     expect(SECURITY_HEADERS["permissions-policy"]).toContain("camera=()");
   });
 
   it("rate limits a noisy key and strips prototype pollution", () => {
     const key = `unit-${Date.now()}`;
-    expect(isolateRateLimit(key, 2, 60_000)).toBe(true);
-    expect(isolateRateLimit(key, 2, 60_000)).toBe(true);
-    expect(isolateRateLimit(key, 2, 60_000)).toBe(false);
+    expect(isolateRateLimit(key, 2, 60_000).ok).toBe(true);
+    expect(isolateRateLimit(key, 2, 60_000).ok).toBe(true);
+    expect(isolateRateLimit(key, 2, 60_000).ok).toBe(false);
     const cleaned = stripDangerousKeys(JSON.parse('{"ok":true,"__proto__":{"admin":true},"constructor":{"x":1}}')) as Record<string, unknown>;
     expect(cleaned.ok).toBe(true);
     expect(Object.prototype.hasOwnProperty.call(cleaned, "__proto__")).toBe(false);
