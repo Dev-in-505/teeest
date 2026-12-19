@@ -9,7 +9,10 @@ import {
   likePattern,
   makeReplyCode,
   normalizeGuess,
+  normalizeRecipientName,
+  normalizeRecipientUsername,
   normalizeReplyCode,
+  sanitizeRecipientMode,
   parseLimit,
   parseOffset,
   sanitizeAuthorName,
@@ -86,6 +89,8 @@ interface WishRow extends Record<string, SqlStorageValue> {
   recipient_name: string;
   recipient_handle: string;
   recipient_platform: string;
+  recipient_norm: string;
+  recipient_username: string;
   reply_code: string | null;
   hint_unlock: string | null;
   hint_available_at: number | null;
@@ -281,6 +286,8 @@ const WISH_SELECT = `
     w.recipient_name,
     w.recipient_handle,
     w.recipient_platform,
+    IFNULL(w.recipient_norm, '') AS recipient_norm,
+    IFNULL(w.recipient_username, '') AS recipient_username,
     w.reply_code,
     w.hint_unlock,
     w.hint_available_at,
@@ -350,6 +357,8 @@ export class WishWall extends DurableObject<Env> {
     this.ensureColumn("wishes", "seal_style", `ALTER TABLE wishes ADD COLUMN seal_style TEXT`);
     this.ensureColumn("wishes", "vip_badge", `ALTER TABLE wishes ADD COLUMN vip_badge INTEGER NOT NULL DEFAULT 0`);
     this.ensureColumn("wishes", "reply_code_hash", `ALTER TABLE wishes ADD COLUMN reply_code_hash TEXT`);
+    this.ensureColumn("wishes", "recipient_norm", `ALTER TABLE wishes ADD COLUMN recipient_norm TEXT NOT NULL DEFAULT ''`);
+    this.ensureColumn("wishes", "recipient_username", `ALTER TABLE wishes ADD COLUMN recipient_username TEXT NOT NULL DEFAULT ''`);
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS wish_replies (
         id TEXT PRIMARY KEY,
@@ -522,6 +531,9 @@ export class WishWall extends DurableObject<Env> {
     this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_wishes_category ON wishes(category)`);
     this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_wishes_recipient ON wishes(recipient_name)`);
     this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_wishes_handle ON wishes(recipient_handle)`);
+    this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_wishes_recipient_norm ON wishes(recipient_norm)`);
+    this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_wishes_recipient_username ON wishes(recipient_username)`);
+    this.backfillRecipientSearch();
     this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_wishes_code ON wishes(reply_code)`);
     this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_replies_wish ON wish_replies(wish_id, created_at ASC)`);
     this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_private_code ON private_replies(reply_code, created_at ASC)`);
@@ -538,6 +550,20 @@ export class WishWall extends DurableObject<Env> {
     const columns = this.ctx.storage.sql.exec<ColumnRow>(`PRAGMA table_info(${table})`).toArray();
     if (!columns.some((entry) => entry.name === column)) {
       this.ctx.storage.sql.exec(alterSql);
+    }
+  }
+
+  private backfillRecipientSearch(): void {
+    const rows = this.ctx.storage.sql
+      .exec<{ id: string; recipient_name: string; recipient_handle: string; recipient_norm: string; recipient_username: string }>(
+        `SELECT id, recipient_name, recipient_handle, IFNULL(recipient_norm, '') AS recipient_norm, IFNULL(recipient_username, '') AS recipient_username FROM wishes`,
+      )
+      .toArray();
+    for (const row of rows) {
+      const norm = normalizeRecipientName(row.recipient_name || "");
+      const username = normalizeRecipientUsername(row.recipient_handle || "");
+      if (row.recipient_norm === norm && row.recipient_username === username) continue;
+      this.ctx.storage.sql.exec(`UPDATE wishes SET recipient_norm = ?, recipient_username = ? WHERE id = ?`, norm, username, row.id);
     }
   }
 
@@ -703,8 +729,8 @@ export class WishWall extends DurableObject<Env> {
     for (const [index, starter] of STARTER_WISHES.entries()) {
       const tokenHash = await this.hashDeleteToken(randomHex(32));
       this.ctx.storage.sql.exec(
-        `INSERT INTO wishes (id, text, author_name, is_anonymous, category, theme, likes, created_at, delete_token_hash, recipient_name)
-         VALUES (?, ?, NULL, 1, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO wishes (id, text, author_name, is_anonymous, category, theme, likes, created_at, delete_token_hash, recipient_name, recipient_norm)
+         VALUES (?, ?, NULL, 1, ?, ?, ?, ?, ?, ?, ?)`,
         randomId(),
         starter.text,
         starter.category,
@@ -713,6 +739,7 @@ export class WishWall extends DurableObject<Env> {
         now - (STARTER_WISHES.length - index) * 60_000,
         tokenHash,
         starter.recipient,
+        normalizeRecipientName(starter.recipient),
       );
     }
   }
@@ -739,6 +766,8 @@ export class WishWall extends DurableObject<Env> {
     name?: unknown;
     handle?: unknown;
     platform?: unknown;
+    recipient?: unknown;
+    mode?: unknown;
   }): Promise<WishListResult> {
     const q = sanitizeSearchQuery(input.q);
     const category = sanitizeCategory(input.category);
@@ -835,7 +864,10 @@ export class WishWall extends DurableObject<Env> {
     }
     const recipientHandle = sanitizeHandle(input.recipientHandle);
     const recipientPlatform = sanitizePlatform(input.recipientPlatform);
-    if ((recipientHandle && !recipientPlatform) || (!recipientHandle && recipientPlatform && input.recipientHandle)) {
+    if (input.recipientHandle && String(input.recipientHandle).trim() && !recipientHandle) {
+      return { ok: false, error: "bad_handle" };
+    }
+    if (!recipientHandle && recipientPlatform) {
       return { ok: false, error: "bad_handle" };
     }
 
@@ -869,8 +901,9 @@ export class WishWall extends DurableObject<Env> {
         id, text, author_name, is_anonymous, category, theme, likes, created_at, delete_token_hash,
         recipient_name, recipient_handle, recipient_platform, reply_code, hint_unlock, hint_available_at,
         hint_handle_hash, hint_name_hash, hint_phone_hash, hint_handle, hint_name, hint_phone,
-        quiz_question, quiz_answer_hash, hidden, device_hash, vip_badge, reply_code_hash
-      ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+        quiz_question, quiz_answer_hash, hidden, device_hash, vip_badge, reply_code_hash,
+        recipient_norm, recipient_username
+      ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
       id,
       text,
       authorName,
@@ -896,6 +929,8 @@ export class WishWall extends DurableObject<Env> {
       deviceHash,
       vipPass ? 1 : 0,
       replyCodeHash,
+      normalizeRecipientName(recipientName),
+      normalizeRecipientUsername(recipientHandle),
     );
     this.rememberPost(fingerprint, actorKey);
     const wish = await this.getWish(id);
@@ -1269,7 +1304,7 @@ export class WishWall extends DurableObject<Env> {
   private filters(
     q: string,
     category: WishCategory | null,
-    input: { name?: unknown; handle?: unknown; platform?: unknown },
+    input: { name?: unknown; handle?: unknown; platform?: unknown; recipient?: unknown; mode?: unknown },
   ): { where: string; params: SqlStorageValue[] } {
     const clauses: string[] = [`IFNULL(w.hidden, 0) = 0`];
     const params: SqlStorageValue[] = [];
@@ -1277,16 +1312,34 @@ export class WishWall extends DurableObject<Env> {
       clauses.push(`w.category = ?`);
       params.push(category);
     }
+    const mode = sanitizeRecipientMode(input.mode);
+    const recipientRaw = typeof input.recipient === "string" ? input.recipient : "";
+    const recipient = sanitizeSearchQuery(recipientRaw);
+    if (recipient && (mode === "username" || (!mode && recipient.startsWith("@")))) {
+      const username = normalizeRecipientUsername(recipient);
+      clauses.push(`(IFNULL(w.recipient_username, '') = ? OR LOWER(w.recipient_handle) = ?)`);
+      params.push(username, username);
+    } else if (recipient) {
+      const norm = normalizeRecipientName(recipient);
+      clauses.push(
+        `(IFNULL(w.recipient_norm, '') = ? OR IFNULL(w.recipient_norm, '') LIKE ? ESCAPE '\\' OR w.recipient_name = ? OR w.recipient_name LIKE ? ESCAPE '\\')`,
+      );
+      params.push(norm, likePattern(norm), recipient, likePattern(recipient));
+    }
     const name = sanitizeRecipientName(input.name);
     if (name) {
-      clauses.push(`(w.recipient_name = ? OR w.recipient_name LIKE ? ESCAPE '\\')`);
-      params.push(name, likePattern(name));
+      const norm = normalizeRecipientName(name);
+      clauses.push(
+        `(w.recipient_name = ? OR w.recipient_name LIKE ? ESCAPE '\\' OR IFNULL(w.recipient_norm, '') = ? OR IFNULL(w.recipient_norm, '') LIKE ? ESCAPE '\\')`,
+      );
+      params.push(name, likePattern(name), norm, likePattern(norm));
     }
-    const handle = sanitizeHandle(input.handle);
+    const handle = sanitizeHandle(input.handle) || (typeof input.handle === "string" ? normalizeRecipientUsername(input.handle) : "");
     const platform = sanitizePlatform(input.platform);
     if (handle) {
-      clauses.push(`w.recipient_handle = ?`);
-      params.push(handle);
+      const username = normalizeRecipientUsername(handle);
+      clauses.push(`(w.recipient_handle = ? OR IFNULL(w.recipient_username, '') = ? OR LOWER(w.recipient_handle) = ?)`);
+      params.push(handle, username, username);
       if (platform) {
         clauses.push(`w.recipient_platform = ?`);
         params.push(platform);

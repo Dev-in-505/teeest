@@ -185,6 +185,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
       name: url.searchParams.get("name"),
       handle: url.searchParams.get("handle"),
       platform: url.searchParams.get("platform"),
+      recipient: url.searchParams.get("recipient") || url.searchParams.get("to"),
+      mode: url.searchParams.get("mode"),
     });
     return json({ ok: true, ...result });
   }

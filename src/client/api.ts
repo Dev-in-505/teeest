@@ -71,6 +71,8 @@ export async function fetchWishes(params: {
   name?: string;
   handle?: string;
   platform?: string;
+  recipient?: string;
+  mode?: "name" | "username";
 }): Promise<WishListResponse> {
   const search = new URLSearchParams();
   if (params.q) search.set("q", params.q);
@@ -79,6 +81,8 @@ export async function fetchWishes(params: {
   if (params.name) search.set("name", params.name);
   if (params.handle) search.set("handle", params.handle);
   if (params.platform) search.set("platform", params.platform);
+  if (params.recipient) search.set("recipient", params.recipient);
+  if (params.mode) search.set("mode", params.mode);
   search.set("limit", String(params.limit ?? 30));
   search.set("offset", String(params.offset ?? 0));
   return parse(await fetch(`/api/wishes?${search}`));

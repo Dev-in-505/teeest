@@ -11,6 +11,8 @@ import {
 import {
   categoryFromQuery,
   likePattern,
+  normalizeRecipientName,
+  normalizeRecipientUsername,
   sanitizeAuthorName,
   sanitizeReplyText,
   sanitizeSearchQuery,
@@ -36,6 +38,14 @@ describe("wish validators", () => {
     expect(categoryFromQuery("أمنية")).toBe("wish");
     expect(categoryFromQuery("prayer")).toBe("prayer");
     expect(likePattern("100%_ok")).toBe("%100\\%\\_ok%");
+  });
+
+  it("normalizes Arabic recipient names and usernames", () => {
+    expect(normalizeRecipientName("أحمَد")).toBe("احمد");
+    expect(normalizeRecipientName("فاطمة")).toBe("فاطمه");
+    expect(normalizeRecipientName("ليلى")).toBe("ليلي");
+    expect(normalizeRecipientName("  آلاء  ")).toBe("الاء");
+    expect(normalizeRecipientUsername("@Sara_1")).toBe("sara_1");
   });
 
   it("only exposes https payment links", () => {

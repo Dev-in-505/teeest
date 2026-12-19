@@ -57,6 +57,10 @@ const PAGE_COPY: Record<string, { title: string; description: string }> = {
     title: "مَكتوب | رسائلي",
     description: "راجع رسائلك ومسودّاتك وأرشيفك الخاص على هذا الجهاز في مَكتوب.",
   },
+  "/my": {
+    title: "مَكتوب | رسائلي",
+    description: "راجع رسائلك ومسودّاتك وأرشيفك الخاص على هذا الجهاز في مَكتوب.",
+  },
   "/name": {
     title: "مَكتوب | رسائل إلى اسم",
     description: "ابحث عن اسم واقرأ الرسائل والأمنيات المكتوبة له على جدار مَكتوب.",
@@ -69,6 +73,7 @@ export function normalizePath(pathname: string): string {
   if (!trimmed) return "/";
   if (trimmed.startsWith("/name/")) return "/name";
   if (trimmed.startsWith("/admin")) return "/admin";
+  if (trimmed === "/mine") return "/my";
   return trimmed;
 }
 
