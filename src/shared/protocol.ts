@@ -61,11 +61,25 @@ export type ServerMatchMessage =
   | { type: "error"; code: string; message: string }
   | { type: "pong"; t?: number };
 
+const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+
+function sanitizeParsed(value: unknown, depth = 0): unknown {
+  if (depth > 6) return null;
+  if (Array.isArray(value)) return value.slice(0, 32).map((item) => sanitizeParsed(item, depth + 1));
+  if (!value || typeof value !== "object") return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (FORBIDDEN_KEYS.has(key) || key.length > 64) continue;
+    out[key] = sanitizeParsed(entry, depth + 1);
+  }
+  return out;
+}
+
 export function parseJson(raw: unknown): unknown {
   if (typeof raw !== "string") return null;
   if (raw.length > 4000) return null;
   try {
-    return JSON.parse(raw) as unknown;
+    return sanitizeParsed(JSON.parse(raw) as unknown);
   } catch {
     return null;
   }

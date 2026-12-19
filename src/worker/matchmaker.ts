@@ -17,6 +17,8 @@ interface QueueAttachment {
   joinedAt: number;
   lastSeen: number;
   ready: boolean;
+  msgCount: number;
+  windowStart: number;
 }
 
 function closeSocket(ws: WebSocket, code: number, reason: string): void {
@@ -53,17 +55,36 @@ export class Matchmaker extends DurableObject<Env> {
       joinedAt: now,
       lastSeen: now,
       ready: false,
+      msgCount: 0,
+      windowStart: now,
     } satisfies QueueAttachment);
     await this.ctx.storage.setAlarm(now + 10_000);
     return new Response(null, { status: 101, webSocket: client });
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    const data = parseJson(typeof message === "string" ? message : new TextDecoder().decode(message));
-    if (!data || typeof data !== "object") return;
-    const msg = data as Record<string, unknown>;
+    const raw = typeof message === "string" ? message : new TextDecoder().decode(message);
+    if (raw.length > 4000) {
+      closeSocket(ws, 4009, "too_large");
+      return;
+    }
     const current = (ws.deserializeAttachment() as QueueAttachment | null) ?? null;
     if (!current) return;
+    const now = Date.now();
+    if (now - (current.windowStart ?? now) > 10_000) {
+      current.msgCount = 0;
+      current.windowStart = now;
+    }
+    current.msgCount = (current.msgCount ?? 0) + 1;
+    ws.serializeAttachment(current);
+    if (current.msgCount > 30) {
+      closeSocket(ws, 4008, "rate");
+      return;
+    }
+
+    const data = parseJson(raw);
+    if (!data || typeof data !== "object") return;
+    const msg = data as Record<string, unknown>;
 
     if (msg.type === "ping") {
       current.lastSeen = Date.now();

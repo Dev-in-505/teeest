@@ -10,7 +10,7 @@ export function burstConfetti(host: HTMLElement): void {
     canvas.remove();
     return;
   }
-  const colors = ["#39f3ff", "#ff4ecd", "#ffc857", "#7dffb3", "#ffffff"];
+  const colors = ["#3dffb0", "#e4c37a", "#8dffc8", "#ffffff", "#1ad48a"];
   const parts = Array.from({ length: 90 }, () => ({
     x: canvas.width / 2,
     y: canvas.height * 0.35,
