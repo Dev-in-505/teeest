@@ -237,6 +237,13 @@ const dict = {
     activateOnLetter: "تفعيل رمز",
     vipActive: "عضوية VIP مفعّلة على هذا الجهاز",
     useVipPin: "تثبيت VIP",
+    codeInvalid: "رمز الشراء غير صالح.",
+    codeUsed: "هذا الرمز مستخدم مسبقاً.",
+    codeExpired: "انتهت صلاحية هذا الرمز.",
+    codeRevoked: "أُبطل هذا الرمز.",
+    adminReady: "تم فتح لوحة المالك.",
+    exportedRmz: "تم تنزيل ملف TXT جاهز لمنصة رمز.",
+    redeemForLetter: "سيُطبَّق الرمز على الرسالة المحددة.",
   },
   en: {
     brand: "Maktoub",
@@ -472,6 +479,13 @@ const dict = {
     activateOnLetter: "Activate code",
     vipActive: "VIP is active on this device",
     useVipPin: "VIP pin",
+    codeInvalid: "This purchase code is invalid.",
+    codeUsed: "This code has already been used.",
+    codeExpired: "This code has expired.",
+    codeRevoked: "This code was revoked.",
+    adminReady: "Owner panel unlocked.",
+    exportedRmz: "Downloaded a RMZ-ready TXT file.",
+    redeemForLetter: "The code will be applied to the selected letter.",
   },
 } as const;
 

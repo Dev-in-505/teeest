@@ -141,6 +141,8 @@ const state = {
   menuOpen: false,
   writeOpen: false,
   advancedOpen: false,
+  storeOpen: false,
+  adminUnlocked: false,
 };
 
 function readMap(key: string): Record<string, string> {
@@ -217,6 +219,11 @@ function errorMessage(error: unknown): string {
   if (code === "hint_locked") return copy.hintLocked;
   if (code === "duplicate") return copy.duplicatePost;
   if (code === "wish_required") return copy.redeemNeedWish;
+  if (code === "bad_code" || code === "invalid_code") return copy.codeInvalid;
+  if (code === "used") return copy.codeUsed;
+  if (code === "expired") return copy.codeExpired;
+  if (code === "revoked") return copy.codeRevoked;
+  if (code === "unauthorized" || code === "admin_unconfigured") return copy.error;
   return copy.error;
 }
 
@@ -972,7 +979,8 @@ function renderWishCard(wish: PublicWish): HTMLElement {
   redeemBtn.type = "button";
   redeemBtn.addEventListener("click", () => {
     state.redeemWishId = wish.id;
-    document.getElementById("vip-modal")?.classList.add("open");
+    state.storeOpen = true;
+    render();
   });
   actions.append(likeBtn, replyBtn, saveBtn, shareBtn, imageBtn, reportBtn, blockBtn, redeemBtn);
   if (isVip()) {
@@ -1428,7 +1436,10 @@ function renderFooter(): HTMLElement {
     const btn = el("button", "text-link", label);
     btn.type = "button";
     btn.addEventListener("click", () => {
-      if (path === "#coupon") document.getElementById("vip-modal")?.classList.add("open");
+      if (path === "#coupon") {
+        state.storeOpen = true;
+        render();
+      }
       else go(path);
     });
     links.append(btn);
@@ -1519,10 +1530,23 @@ function renderShareModal(): HTMLElement {
   return node;
 }
 
+function closeStoreModal(): void {
+  state.storeOpen = false;
+  state.redeemWishId = "";
+  document.getElementById("vip-modal")?.classList.remove("open");
+}
+
 function renderVipModal(): HTMLElement {
   const copy = t(state.lang);
   const { overlay: node, card } = overlay("vip-modal");
-  card.append(el("h3", "", copy.storeTitle), el("p", "hint", copy.storeHint));
+  if (state.storeOpen) node.classList.add("open");
+  const head = el("div", "spread");
+  head.append(el("h3", "", copy.storeTitle));
+  const close = el("button", "text-link", copy.close);
+  close.type = "button";
+  close.addEventListener("click", () => closeStoreModal());
+  head.append(close);
+  card.append(head, el("p", "hint", copy.storeHint));
   if (!storeConfig().ready) card.append(el("p", "hint", copy.storeReady));
   card.append(renderStoreCatalog(true), renderRedeemBox());
   const coupon = field(copy.couponPlaceholder, state.coupon, (value) => (state.coupon = value));
@@ -1533,11 +1557,14 @@ function renderVipModal(): HTMLElement {
       const result = await checkCoupon(state.coupon);
       state.couponOk = result.valid;
       toast(result.valid ? copy.couponValid : copy.couponInvalid);
+      state.storeOpen = true;
       render();
-      document.getElementById("vip-modal")?.classList.add("open");
     } catch (error) {
       toast(errorMessage(error));
     }
+  });
+  node.addEventListener("click", (event) => {
+    if (event.target === node) closeStoreModal();
   });
   card.append(el("p", "hint", copy.haveCoupon), coupon, check);
   if (state.couponOk) {
@@ -1593,6 +1620,7 @@ function renderRedeemBox(): HTMLElement {
   const box = el("div", "panel");
   box.append(el("h3", "", copy.redeemTitle));
   if (isVip()) box.append(el("p", "hint", copy.vipActive));
+  if (state.redeemWishId) box.append(el("p", "hint", copy.redeemForLetter));
   const input = field(copy.redeemPlaceholder, state.redeemCode, (value) => (state.redeemCode = value));
   const wish = field(copy.redeemNeedWish, state.redeemWishId, (value) => (state.redeemWishId = value));
   const goBtn = el("button", "solid", copy.redeemAction);
@@ -1602,8 +1630,9 @@ function renderRedeemBox(): HTMLElement {
       const result = await redeemStoreCode({ code: state.redeemCode, wishId: state.redeemWishId || undefined });
       if (result.vipToken) localStorage.setItem(VIP_TOKEN_KEY, result.vipToken);
       state.redeemCode = "";
+      state.redeemWishId = "";
       toast(result.message);
-      document.getElementById("vip-modal")?.classList.remove("open");
+      state.storeOpen = false;
       if (state.view === "home") await loadWall(true);
       else render();
     } catch (error) {
@@ -1635,7 +1664,7 @@ function renderHighlights(): HTMLElement {
   for (const wish of items) {
     const row = el("button", "simple-item");
     row.type = "button";
-    row.append(el("span", "", wish.isPinned ? copy.pinnedBadge : wish.text.slice(0, 80)));
+    row.append(el("span", "", `${wish.isPinned ? `${copy.pinnedBadge} · ` : ""}${wish.text.slice(0, 80)}`));
     row.addEventListener("click", () => {
       document.getElementById(`wish-${wish.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
     });
@@ -1693,12 +1722,19 @@ function renderAdminPage(): HTMLElement {
       const data = await fetchAdminCodes(state.adminSecret, state.adminPerk);
       state.adminStats = data.stats;
       state.adminUnused = data.unused;
+      state.adminUnlocked = true;
+      toast(copy.adminReady);
       render();
     } catch (error) {
+      state.adminUnlocked = false;
       toast(errorMessage(error));
     }
   });
-  page.append(secret, unlock);
+  if (!state.adminUnlocked) {
+    page.append(secret, unlock);
+    return page;
+  }
+  page.append(el("p", "hint", copy.adminReady));
   const stats = el("div", "stats");
   for (const [value, label] of [
     [state.adminStats.total, copy.statsTotal],
@@ -1750,7 +1786,7 @@ function renderAdminPage(): HTMLElement {
     const txt = rmzCodesTxt(unusedCodes);
     await navigator.clipboard.writeText(txt.trim());
     downloadText(`rmz-${state.adminPerk}-codes.txt`, txt, "text/plain");
-    toast(copy.copied);
+    toast(copy.exportedRmz);
   });
   const exportCsv = el("button", "outline", copy.exportCsv);
   exportCsv.type = "button";
@@ -1777,7 +1813,9 @@ function renderAdminPage(): HTMLElement {
       toast(errorMessage(error));
     }
   });
-  page.append(perks, count, days, uses, generate, exportRmz, exportCsv, copyBtn, revoke);
+  const adminActions = el("div", "admin-actions");
+  adminActions.append(generate, exportRmz, exportCsv, copyBtn, revoke);
+  page.append(perks, count, days, uses, adminActions);
   if (unusedCodes.length) page.append(el("pre", "admin-codes preview-box", unusedCodes.join("\n")));
   return page;
 }
@@ -1895,7 +1933,10 @@ async function route(): Promise<void> {
     if (path === "/drafts" || url.searchParams.get("tab") === "drafts") state.mineTab = "drafts";
     if (path === "/archive") state.mineTab = "archive";
   }   else if (path === "/trend") state.view = "trend";
-  else if (path === "/store") state.view = "store";
+  else if (path === "/store") {
+    state.view = "store";
+    state.redeemWishId = "";
+  }
   else if (path === "/admin") state.view = "admin";
   else if (path === "/about") state.view = "about";
   else if (path === "/terms") state.view = "terms";
@@ -1926,7 +1967,9 @@ async function route(): Promise<void> {
       const data = await fetchAdminCodes(state.adminSecret, state.adminPerk);
       state.adminStats = data.stats;
       state.adminUnused = data.unused;
+      state.adminUnlocked = true;
     } catch (error) {
+      state.adminUnlocked = false;
       toast(errorMessage(error));
     }
     render();
@@ -1942,6 +1985,16 @@ async function boot(): Promise<void> {
     state.config = null;
   }
   window.addEventListener("popstate", () => void route());
+  window.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    if (state.storeOpen || state.writeOpen || state.menuOpen) {
+      state.storeOpen = false;
+      state.redeemWishId = "";
+      state.writeOpen = false;
+      state.menuOpen = false;
+      render();
+    }
+  });
   await route();
   const wishId = new URLSearchParams(location.search).get("wish");
   if (wishId) {

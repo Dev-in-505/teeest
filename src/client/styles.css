@@ -461,6 +461,8 @@ textarea:focus, input:focus, select:focus { border-color: color-mix(in srgb, var
 .highlights h2 { font-size: 1.15rem; }
 .suggest-chip, .search-suggest { margin-top: 8px; }
 .admin-codes { white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: 0.86rem; }
+.admin-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
+.modal-card .spread h3 { margin: 0; }
 .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 14px; }
 .stat { padding: 12px; border: 1px solid var(--line); border-radius: 16px; background: var(--card); }
 .stat b { display: block; font-size: 1.2rem; color: var(--emerald); }
