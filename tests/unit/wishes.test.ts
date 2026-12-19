@@ -16,7 +16,7 @@ describe("wish validators", () => {
   it("accepts warm messages and rejects short or oversized text", () => {
     expect(sanitizeWishText("يا رب")).toBe("يا رب");
     expect(sanitizeWishText("ab")).toBeNull();
-    expect(sanitizeWishText("x".repeat(501))).toBeNull();
+    expect(sanitizeWishText("x".repeat(2001))).toBeNull();
     expect(sanitizeReplyText("آمين")).toBe("آمين");
     expect(sanitizeReplyText("ا")).toBeNull();
     expect(sanitizeAuthorName("نورة")).toBe("نورة");

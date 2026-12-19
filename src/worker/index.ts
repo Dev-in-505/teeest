@@ -31,6 +31,13 @@ async function limit(env: Env, request: Request, bucket: string, max: number, wi
   return wallStub(env).rateLimit(`${bucket}:${ip}`, max, windowMs);
 }
 
+function couponCodes(env: Env): string[] {
+  return (env.VIP_COUPON_CODES || "")
+    .split(/[,\s]+/)
+    .map((code) => code.replace(/[^A-Za-z0-9]/g, "").toUpperCase())
+    .filter((code) => code.length === 12);
+}
+
 function deleteTokenFrom(request: Request, body: Record<string, unknown>): string | null {
   const header = request.headers.get("x-delete-token");
   if (header) return header.trim();
@@ -71,6 +78,9 @@ async function handle(request: Request, env: Env): Promise<Response> {
       sort: url.searchParams.get("sort"),
       limit: url.searchParams.get("limit"),
       offset: url.searchParams.get("offset"),
+      name: url.searchParams.get("name"),
+      handle: url.searchParams.get("handle"),
+      platform: url.searchParams.get("platform"),
     });
     return json({ ok: true, ...result });
   }
@@ -84,9 +94,77 @@ async function handle(request: Request, env: Env): Promise<Response> {
       isAnonymous: body.isAnonymous,
       category: body.category,
       theme: body.theme,
+      recipientName: body.recipientName,
+      recipientHandle: body.recipientHandle,
+      recipientPlatform: body.recipientPlatform,
+      withReplyCode: body.withReplyCode,
+      hintHandle: body.hintHandle,
+      hintName: body.hintName,
+      hintPhone: body.hintPhone,
+      hintUnlock: body.hintUnlock,
+      quizQuestion: body.quizQuestion,
+      quizAnswer: body.quizAnswer,
+      deviceId: request.headers.get("x-device-id") || body.deviceId,
     });
     if (!created.ok) return json({ ok: false, error: created.error }, 400);
     return json({ ok: true, wish: created.wish, deleteToken: created.deleteToken, total: created.total });
+  }
+
+  if (url.pathname === "/api/trend" && request.method === "GET") {
+    return json({ ok: true, ...((await wallStub(env).trend()) as object) });
+  }
+
+  if (url.pathname === "/api/vip" && request.method === "GET") {
+    return json({ ok: true, cards: await wallStub(env).listVip() });
+  }
+
+  if (url.pathname === "/api/vip/check" && request.method === "POST") {
+    if (!(await limit(env, request, "vip-check", 12, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const body = await readJsonBody(request);
+    const checked = await wallStub(env).checkCoupon(body.code, couponCodes(env));
+    if (!checked.ok) return json({ ok: false, error: checked.error }, 400);
+    return json({ ok: true, valid: checked.valid });
+  }
+
+  if (url.pathname === "/api/vip/redeem" && request.method === "POST") {
+    if (!(await limit(env, request, "vip-redeem", 6, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const body = await readJsonBody(request);
+    const redeemed = await wallStub(env).redeemCoupon(body, couponCodes(env));
+    if (!redeemed.ok) return json({ ok: false, error: redeemed.error }, 400);
+    return json({ ok: true, card: redeemed.card });
+  }
+
+  if (url.pathname === "/api/support" && request.method === "POST") {
+    if (!(await limit(env, request, "support", 6, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const body = await readJsonBody(request);
+    const saved = await wallStub(env).support(body.kind, body.text);
+    if (!saved.ok) return json({ ok: false, error: saved.error }, 400);
+    return json({ ok: true });
+  }
+
+  if (url.pathname === "/api/codes/reply" && request.method === "POST") {
+    if (!(await limit(env, request, "code-reply", 12, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const body = await readJsonBody(request);
+    const created = await wallStub(env).createPrivateReply(body.code, body.text);
+    if (!created.ok) return json({ ok: false, error: created.error }, created.error === "not_found" ? 404 : 400);
+    return json({ ok: true, reply: created.reply, deleteToken: created.deleteToken });
+  }
+
+  if (url.pathname === "/api/codes/inbox" && request.method === "GET") {
+    const replies = await wallStub(env).listPrivateReplies(url.searchParams.get("code"));
+    if (!replies) return json({ ok: false, error: "not_found" }, 404);
+    return json({ ok: true, replies });
+  }
+
+  if (url.pathname === "/api/wishes/delete-by-token" && request.method === "POST") {
+    if (!(await limit(env, request, "wish-delete", 20, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const body = await readJsonBody(request);
+    const deleted = await wallStub(env).deleteWishByToken(deleteTokenFrom(request, body));
+    if (!deleted.ok) {
+      const status = deleted.error === "not_found" ? 404 : deleted.error === "forbidden" ? 403 : 400;
+      return json({ ok: false, error: deleted.error }, status);
+    }
+    return json({ ok: true, id: deleted.id, total: deleted.total });
   }
 
   if (url.pathname === "/api/wishes/random" && request.method === "GET") {
@@ -120,6 +198,16 @@ async function handle(request: Request, env: Env): Promise<Response> {
       return json({ ok: true, reply: created.reply, deleteToken: created.deleteToken, replyCount: created.replyCount });
     }
 
+    if (replyId && request.method === "POST" && url.searchParams.get("hide") === "1") {
+      const body = await readJsonBody(request);
+      const hidden = await wallStub(env).hideReply(wishId, replyId, deleteTokenFrom(request, body));
+      if (!hidden.ok) {
+        const status = hidden.error === "not_found" ? 404 : hidden.error === "forbidden" ? 403 : 400;
+        return json({ ok: false, error: hidden.error }, status);
+      }
+      return json({ ok: true, replyCount: hidden.replyCount });
+    }
+
     if (replyId && request.method === "DELETE") {
       if (!(await limit(env, request, "wish-delete", 20, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
       const body = request.headers.get("content-type")?.includes("application/json") ? await readJsonBody(request) : {};
@@ -140,6 +228,54 @@ async function handle(request: Request, env: Env): Promise<Response> {
     const liked = await wallStub(env).likeWish(wishId, `ip:${clientIp(request)}`);
     if (!liked.ok) return json({ ok: false, error: liked.error }, 404);
     return json({ ok: true, id: liked.id, likes: liked.likes });
+  }
+
+  const hintMatch = url.pathname.match(/^\/api\/wishes\/([^/]+)\/hint$/);
+  if (hintMatch && request.method === "POST") {
+    const wishId = decodeURIComponent(hintMatch[1] ?? "");
+    if (!isWishId(wishId)) return json({ ok: false, error: "bad_id" }, 400);
+    if (!(await limit(env, request, "wish-hint", 20, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const body = await readJsonBody(request);
+    const unlocked = await wallStub(env).unlockHint(wishId, body.guess);
+    if (!unlocked.ok) {
+      const status = unlocked.error === "not_found" ? 404 : unlocked.error === "hint_locked" ? 423 : 400;
+      return json({ ok: false, error: unlocked.error }, status);
+    }
+    return json({ ok: true, matched: unlocked.matched, revealed: unlocked.revealed ?? null });
+  }
+
+  const quizMatch = url.pathname.match(/^\/api\/wishes\/([^/]+)\/quiz$/);
+  if (quizMatch && request.method === "POST") {
+    const wishId = decodeURIComponent(quizMatch[1] ?? "");
+    if (!isWishId(wishId)) return json({ ok: false, error: "bad_id" }, 400);
+    if (!(await limit(env, request, "wish-quiz", 20, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const body = await readJsonBody(request);
+    const answered = await wallStub(env).answerQuiz(wishId, body.answer);
+    if (!answered.ok) return json({ ok: false, error: answered.error }, answered.error === "not_found" ? 404 : 400);
+    return json({ ok: true, matched: answered.matched });
+  }
+
+  const reportMatch = url.pathname.match(/^\/api\/wishes\/([^/]+)\/report$/);
+  if (reportMatch && request.method === "POST") {
+    const wishId = decodeURIComponent(reportMatch[1] ?? "");
+    if (!isWishId(wishId)) return json({ ok: false, error: "bad_id" }, 400);
+    if (!(await limit(env, request, "wish-report", 12, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const body = await readJsonBody(request);
+    const reported = await wallStub(env).report("wish", wishId, body.reason);
+    if (!reported.ok) return json({ ok: false, error: reported.error }, 404);
+    return json({ ok: true });
+  }
+
+  const replyReportMatch = url.pathname.match(/^\/api\/wishes\/([^/]+)\/replies\/([^/]+)\/report$/);
+  if (replyReportMatch && request.method === "POST") {
+    const wishId = decodeURIComponent(replyReportMatch[1] ?? "");
+    const replyId = decodeURIComponent(replyReportMatch[2] ?? "");
+    if (!isWishId(wishId) || !isWishId(replyId)) return json({ ok: false, error: "bad_id" }, 400);
+    if (!(await limit(env, request, "reply-report", 12, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const body = await readJsonBody(request);
+    const reported = await wallStub(env).report("reply", replyId, body.reason);
+    if (!reported.ok) return json({ ok: false, error: reported.error }, 404);
+    return json({ ok: true });
   }
 
   const wishMatch = url.pathname.match(/^\/api\/wishes\/([^/]+)$/);

@@ -12,4 +12,5 @@ export interface Env {
   MOYASAR_PAYMENT_URL?: string;
   BUYMEACOFFEE_URL?: string;
   STC_PAY_INFO?: string;
+  VIP_COUPON_CODES?: string;
 }
