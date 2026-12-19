@@ -29,6 +29,11 @@ describe("discoverability endpoints", () => {
     expect(body).toContain("<loc>https://maktoub.pages.dev/write</loc>");
     expect(body).toContain("<loc>https://maktoub.pages.dev/trend</loc>");
     expect(body).toContain("<loc>https://maktoub.pages.dev/store</loc>");
+    expect(body).toContain("<loc>https://maktoub.pages.dev/about</loc>");
+    expect(body).toContain("<loc>https://maktoub.pages.dev/privacy</loc>");
+    expect(body).toContain("<loc>https://maktoub.pages.dev/terms</loc>");
+    expect(body).toContain("<loc>https://maktoub.pages.dev/contact</loc>");
+    expect(body).not.toContain("/admin");
     expect(body).toContain("<priority>1.0</priority>");
     expect(body).toMatch(/<lastmod>\d{4}-\d{2}-\d{2}<\/lastmod>/);
   });
@@ -74,6 +79,36 @@ describe("discoverability endpoints", () => {
     expect(storeHtml).toContain("ختم التوقيع الموثّق");
     expect(storeHtml).toContain("باقة VIP الشاملة");
     expect(storeHtml).toContain('"priceCurrency":"SAR"');
+    expect(storeHtml).toContain("https://maktoub.rmz.gg/product/tthbyt-alrsal-fy-alsdar-24-saaa-1");
+    expect(storeHtml).toContain("https://maktoub.rmz.gg/product/albtak-almlky-almthhb-6");
+    expect(storeHtml).toContain("https://maktoub.rmz.gg/product/khtm-altokyaa-almothk-1");
+    expect(storeHtml).toContain("https://maktoub.rmz.gg/product/bak-mktob-vip-alshaml-6");
+  });
+
+  it("returns HTTP 404 and noindex for unknown routes while keeping valid SPA paths", async () => {
+    const missing = await get("/does-not-exist-xyz");
+    expect(missing.status).toBe(404);
+    expect(missing.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    const missingHtml = await missing.text();
+    expect(missingHtml).toContain('name="robots" content="noindex, nofollow"');
+    expect(missingHtml).toContain("الصفحة غير موجودة");
+
+    for (const path of ["/", "/write", "/my", "/trend", "/store", "/about", "/privacy", "/terms", "/contact"]) {
+      const response = await get(path);
+      expect(response.status).toBe(200);
+    }
+  });
+
+  it("sets long-term cache headers on hashed assets and day-long cache on static brand files", async () => {
+    const hashed = await get("/assets/app-testhash.js");
+    expect(hashed.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+
+    const photo = await get("/developer.jpg");
+    expect(photo.headers.get("cache-control")).toBe("public, max-age=86400");
+    const og = await get("/og-maktoub.png");
+    expect(og.headers.get("cache-control")).toBe("public, max-age=86400");
+    const manifest = await get("/manifest.webmanifest");
+    expect(manifest.headers.get("cache-control")).toBe("public, max-age=86400");
   });
 
   it("serves the Google Search Console verification file without redirecting", async () => {
