@@ -1,0 +1,201 @@
+import { exports } from "cloudflare:workers";
+import { describe, expect, it } from "vitest";
+
+function ip(): string {
+  return `203.0.113.${Math.floor(Math.random() * 200) + 1}-${crypto.randomUUID()}`;
+}
+
+async function post(path: string, body: unknown, clientIp = ip()) {
+  return exports.default.fetch(`https://saha.test${path}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "cf-connecting-ip": clientIp,
+    },
+    body: JSON.stringify(body),
+  });
+}
+
+async function get(path: string, clientIp = ip()) {
+  return exports.default.fetch(`https://saha.test${path}`, {
+    headers: { "cf-connecting-ip": clientIp },
+  });
+}
+
+async function del(path: string, token?: string, clientIp = ip()) {
+  return exports.default.fetch(`https://saha.test${path}`, {
+    method: "DELETE",
+    headers: {
+      "cf-connecting-ip": clientIp,
+      ...(token ? { "x-delete-token": token } : {}),
+    },
+  });
+}
+
+describe("security headers and config", () => {
+  it("sets hardening headers and reports wishes-wall health", async () => {
+    const health = await get("/api/health");
+    expect(health.status).toBe(200);
+    expect(health.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(health.headers.get("x-frame-options")).toBe("DENY");
+    expect(health.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin");
+    expect(health.headers.get("content-security-policy")).toContain("default-src 'self'");
+    expect(health.headers.get("permissions-policy")).toContain("microphone=()");
+    expect(health.headers.get("strict-transport-security")).toContain("max-age=31536000");
+    const body = (await health.json()) as { version: string; app: string; service: string };
+    expect(body.version).toBe("3.0.0");
+    expect(body.app).toBe("wishes-wall");
+    expect(body.service).toBe("saha-arcade");
+  });
+
+  it("exposes payment config without secrets", async () => {
+    const response = await get("/api/config");
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { ok: boolean; payments: Record<string, string | null>; developer: { x: string } };
+    expect(body.ok).toBe(true);
+    expect(body.payments).toHaveProperty("stripe");
+    expect(body.developer.x).toContain("x.com/plhkla");
+    expect(JSON.stringify(body)).not.toContain("SESSION_SECRET");
+  });
+});
+
+describe("wishes wall", () => {
+  it("seeds starter wishes and lists totals", async () => {
+    const response = await get("/api/wishes");
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { ok: boolean; total: number; wishes: Array<{ text: string }>; totalLikes: number };
+    expect(body.ok).toBe(true);
+    expect(body.total).toBeGreaterThanOrEqual(4);
+    expect(body.wishes.length).toBeGreaterThanOrEqual(4);
+    expect(body.totalLikes).toBeGreaterThanOrEqual(0);
+  });
+
+  it("posts anonymous and named wishes and updates the total", async () => {
+    const before = (await (await get("/api/wishes")).json()) as { total: number };
+    const anonymous = await post("/api/wishes", {
+      text: "أتمنى لك يوماً خفيفاً وجميلاً",
+      isAnonymous: true,
+      category: "wish",
+      theme: "emerald",
+    });
+    expect(anonymous.status).toBe(200);
+    const anonBody = (await anonymous.json()) as { wish: { isAnonymous: boolean; authorName: string | null }; deleteToken: string; total: number };
+    expect(anonBody.wish.isAnonymous).toBe(true);
+    expect(anonBody.wish.authorName).toBeNull();
+    expect(anonBody.deleteToken).toMatch(/^[a-f0-9]{64}$/);
+    expect(anonBody.total).toBe(before.total + 1);
+
+    const named = await post("/api/wishes", {
+      text: "رسالة خاصة من الاختبار للاسم الظاهر",
+      isAnonymous: false,
+      authorName: "سارة",
+      category: "message",
+      theme: "gold",
+    });
+    const namedBody = (await named.json()) as { wish: { isAnonymous: boolean; authorName: string | null }; total: number };
+    expect(namedBody.wish.isAnonymous).toBe(false);
+    expect(namedBody.wish.authorName).toBe("سارة");
+    expect(namedBody.total).toBe(before.total + 2);
+  });
+
+  it("searches, filters by category, and sorts popular wishes", async () => {
+    const marker = `بحثفريد${crypto.randomUUID().slice(0, 8)}`;
+    await post("/api/wishes", { text: `رسالة ${marker} للبحث`, isAnonymous: false, authorName: "فهد", category: "advice", theme: "sky" });
+    const search = (await (await get(`/api/wishes?q=${encodeURIComponent(marker)}`)).json()) as { filteredTotal: number; wishes: Array<{ text: string }> };
+    expect(search.filteredTotal).toBeGreaterThanOrEqual(1);
+    expect(search.wishes.some((wish) => wish.text.includes(marker))).toBe(true);
+
+    const filtered = (await (await get("/api/wishes?category=prayer")).json()) as { wishes: Array<{ category: string }> };
+    expect(filtered.wishes.every((wish) => wish.category === "prayer")).toBe(true);
+
+    const popular = await get("/api/wishes?sort=popular");
+    expect(popular.status).toBe(200);
+  });
+
+  it("likes a wish, returns a random wish, and fetches by id", async () => {
+    const created = (await (await post("/api/wishes", { text: "أمنية للتفاعل والعشوائية", category: "wish", theme: "rose" })).json()) as {
+      wish: { id: string; likes: number };
+    };
+    const liked = await post(`/api/wishes/${created.wish.id}/like`, {});
+    expect(liked.status).toBe(200);
+    const likeBody = (await liked.json()) as { likes: number };
+    expect(likeBody.likes).toBeGreaterThanOrEqual(1);
+
+    const fetched = (await (await get(`/api/wishes/${created.wish.id}`)).json()) as { wish: { id: string } };
+    expect(fetched.wish.id).toBe(created.wish.id);
+
+    const random = await get("/api/wishes/random");
+    expect(random.status).toBe(200);
+    const randomBody = (await random.json()) as { wish: { id: string } };
+    expect(randomBody.wish.id).toBeTruthy();
+    const nextRandom = await get(`/api/wishes/random?exclude=${created.wish.id}`);
+    expect(nextRandom.status).toBe(200);
+    const nextBody = (await nextRandom.json()) as { wish: { id: string } };
+    expect(nextBody.wish.id).not.toBe(created.wish.id);
+  });
+
+  it("rejects invalid wishes and rate limits noisy posters", async () => {
+    const short = await post("/api/wishes", { text: "لا", category: "wish" });
+    expect(short.status).toBe(400);
+    const badCategory = await post("/api/wishes", { text: "نص صالح للرفض", category: "spam" });
+    expect(badCategory.status).toBe(400);
+
+    const noisyIp = ip();
+    let lastStatus = 0;
+    for (let i = 0; i < 7; i++) {
+      const response = await post("/api/wishes", { text: `رسالة حد المعدل رقم ${i} للنص`, category: "thought" }, noisyIp);
+      lastStatus = response.status;
+    }
+    expect(lastStatus).toBe(429);
+  });
+
+  it("deletes a wish with a valid token and rejects a bad token", async () => {
+    const created = (await (await post("/api/wishes", { text: "رسالة قابلة للحذف من صاحبها", category: "message" })).json()) as {
+      wish: { id: string };
+      deleteToken: string;
+      total: number;
+    };
+    const forbidden = await del(`/api/wishes/${created.wish.id}`, "a".repeat(64));
+    expect(forbidden.status).toBe(403);
+
+    const reply = await post(`/api/wishes/${created.wish.id}/replies`, { text: "رد سيُحذف مع الرسالة", isAnonymous: true });
+    expect(reply.status).toBe(200);
+
+    const deleted = await del(`/api/wishes/${created.wish.id}`, created.deleteToken);
+    expect(deleted.status).toBe(200);
+    const deletedBody = (await deleted.json()) as { ok: boolean; total: number };
+    expect(deletedBody.ok).toBe(true);
+    expect(deletedBody.total).toBe(created.total - 1);
+
+    const missing = await get(`/api/wishes/${created.wish.id}`);
+    expect(missing.status).toBe(404);
+    const replies = await get(`/api/wishes/${created.wish.id}/replies`);
+    expect(replies.status).toBe(404);
+  });
+
+  it("posts, lists, and deletes replies", async () => {
+    const created = (await (await post("/api/wishes", { text: "رسالة مفتوحة للردود اللطيفة", category: "thought" })).json()) as {
+      wish: { id: string };
+    };
+    const posted = await post(`/api/wishes/${created.wish.id}/replies`, {
+      text: "رد جميل من الاختبار",
+      isAnonymous: false,
+      authorName: "ماجد",
+    });
+    expect(posted.status).toBe(200);
+    const replyBody = (await posted.json()) as { reply: { id: string; authorName: string | null }; deleteToken: string; replyCount: number };
+    expect(replyBody.reply.authorName).toBe("ماجد");
+    expect(replyBody.replyCount).toBeGreaterThanOrEqual(1);
+
+    const listed = (await (await get(`/api/wishes/${created.wish.id}/replies`)).json()) as { replies: Array<{ id: string }> };
+    expect(listed.replies.some((reply) => reply.id === replyBody.reply.id)).toBe(true);
+
+    const wall = (await (await get(`/api/wishes/${created.wish.id}`)).json()) as { wish: { replyCount: number } };
+    expect(wall.wish.replyCount).toBeGreaterThanOrEqual(1);
+
+    const badDelete = await del(`/api/wishes/${created.wish.id}/replies/${replyBody.reply.id}`, "b".repeat(64));
+    expect(badDelete.status).toBe(403);
+    const goodDelete = await del(`/api/wishes/${created.wish.id}/replies/${replyBody.reply.id}`, replyBody.deleteToken);
+    expect(goodDelete.status).toBe(200);
+  });
+});
