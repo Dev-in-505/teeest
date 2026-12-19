@@ -23,6 +23,12 @@ export const SECURITY_HEADERS: Record<string, string> = {
 };
 
 export function applySecurityHeaders(response: Response): Response {
+  // WebSocket upgrades must be returned intact. Reconstructing a Response
+  // drops `webSocket`, and the standard constructor rejects status 101.
+  if (response.status === 101 || response.webSocket) {
+    return response;
+  }
+
   const headers = new Headers(response.headers);
   for (const [key, value] of Object.entries(SECURITY_HEADERS)) {
     headers.set(key, value);
