@@ -5,6 +5,7 @@ import { HASH_DOMAINS, domainHash, hmacSha256Hex, readAdminSession, secretsMatch
 import type { Env } from "./env";
 import { AccountHub, GameRoom, Matchmaker } from "./legacy";
 import { applyCors, applySecurityHeaders, clientIp, csrfRejected, isolateRateLimit } from "./security";
+import { htmlDocumentResponse, isHtmlDocumentPath, isSeoFilePath, seoFileResponse } from "./seo";
 import {
   ADMIN_COOKIE,
   ADMIN_SESSION_TTL_SEC,
@@ -156,6 +157,10 @@ async function handle(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
 
   if (csrfRejected(request)) return json({ ok: false, error: "forbidden_origin" }, 403);
+
+  if ((request.method === "GET" || request.method === "HEAD") && isSeoFilePath(url.pathname)) {
+    return seoFileResponse(url.pathname, request.method);
+  }
 
   if (url.pathname === "/api/health") {
     return json({ ok: true, service: "saha-arcade", version: "3.0.0", app: "wishes-wall" });
@@ -567,10 +572,15 @@ async function handle(request: Request, env: Env): Promise<Response> {
     return json({ ok: false, error: "not_found" }, 404);
   }
 
+  if ((request.method === "GET" || request.method === "HEAD") && isHtmlDocumentPath(url.pathname)) {
+    return htmlDocumentResponse(request, env);
+  }
+
   const asset = await env.ASSETS.fetch(request);
   if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) {
     const headers = new Headers(asset.headers);
     headers.set("cache-control", "no-store, max-age=0");
+    headers.set("x-robots-tag", "noindex, nofollow");
     return new Response(asset.body, { status: asset.status, statusText: asset.statusText, headers });
   }
   return asset;

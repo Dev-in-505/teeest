@@ -45,6 +45,7 @@ export function applySecurityHeaders(response: Response, request?: Request): Res
     const url = new URL(request.url);
     if (url.pathname.startsWith("/api/") || url.pathname === "/admin" || url.pathname.startsWith("/admin/")) {
       headers.set("cache-control", "no-store, max-age=0");
+      headers.set("x-robots-tag", "noindex, nofollow");
     }
     applyCors(headers, request);
   }

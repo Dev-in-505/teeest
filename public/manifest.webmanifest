@@ -1,0 +1,26 @@
+{
+  "name": "مَكتوب | رسائل وأمنيات",
+  "short_name": "مَكتوب",
+  "description": "جدار الرسائل والأمنيات — اكتب رسالتك أو أمنيتك بصمت أو باسمك",
+  "lang": "ar",
+  "dir": "rtl",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#0F4C5C",
+  "background_color": "#FAF7F2",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/og-maktoub.png",
+      "sizes": "1200x630",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

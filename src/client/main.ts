@@ -51,6 +51,7 @@ import {
   type ConfigResponse,
 } from "./api";
 import { categoryLabel, platformLabel, t, themeLabel, type Lang } from "./i18n";
+import { seoForPath } from "../shared/seo";
 import { downloadWishCard } from "./share-card";
 
 const TOKENS_KEY = "saha_wish_tokens";
@@ -211,7 +212,24 @@ function applyChrome(): void {
   document.documentElement.dir = state.lang === "ar" ? "rtl" : "ltr";
   document.documentElement.dataset.theme = state.theme;
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute("content", state.theme === "dark" ? "#0b1116" : "#f7f8f6");
+  if (meta) meta.setAttribute("content", state.theme === "dark" ? "#0b1116" : "#0F4C5C");
+}
+
+function applySeo(): void {
+  const seo = seoForPath(location.pathname);
+  document.title = seo.title;
+  const description = document.querySelector('meta[name="description"]');
+  if (description) description.setAttribute("content", seo.description);
+  const robots = document.querySelector('meta[name="robots"]');
+  if (robots) robots.setAttribute("content", seo.robots);
+  const canonical = document.querySelector('link[rel="canonical"]');
+  if (canonical) canonical.setAttribute("href", seo.canonical);
+  const ogTitle = document.querySelector('meta[property="og:title"]');
+  if (ogTitle) ogTitle.setAttribute("content", seo.title);
+  const ogDescription = document.querySelector('meta[property="og:description"]');
+  if (ogDescription) ogDescription.setAttribute("content", seo.description);
+  const ogUrl = document.querySelector('meta[property="og:url"]');
+  if (ogUrl) ogUrl.setAttribute("content", seo.canonical);
 }
 function errorMessage(error: unknown): string {
   const copy = t(state.lang);
@@ -339,7 +357,7 @@ function render(): void {
   else shell.append(renderDoc(copy.missing, copy.backHome));
   shell.append(renderFooter());
   app.append(shell, renderSupportModal(), renderSpotlight(), renderShareModal(), renderVipModal(), renderCodesModal(), renderWriteModal(), renderRemember());
-  document.title = copy.pageTitle;
+  applySeo();
 }
 
 function openWrite(): void {
@@ -1950,7 +1968,11 @@ async function openRandom(wish?: PublicWish, excludeId?: string): Promise<void> 
 async function route(): Promise<void> {
   const url = new URL(location.href);
   const path = url.pathname;
-  if (path === "/" || path === "") state.view = "home";
+  if (path === "/" || path === "") {
+    state.view = "home";
+    const q = url.searchParams.get("q");
+    if (q) state.query = q;
+  }
   else if (path === "/name" || path.startsWith("/name/")) {
     state.view = "name";
     state.nameQuery = url.searchParams.get("name") || decodeURIComponent(path.replace("/name/", "")) || state.nameQuery;

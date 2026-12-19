@@ -1,0 +1,92 @@
+import { exports } from "cloudflare:workers";
+import { describe, expect, it } from "vitest";
+
+async function get(path: string) {
+  return exports.default.fetch(`https://saha.test${path}`, {
+    headers: { "cf-connecting-ip": `seo-${crypto.randomUUID()}` },
+  });
+}
+
+describe("discoverability endpoints", () => {
+  it("serves robots.txt as UTF-8 plain text", async () => {
+    const response = await get("/robots.txt");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+    const body = await response.text();
+    expect(body).toContain("User-agent: *");
+    expect(body).toContain("Allow: /");
+    expect(body).toContain("Disallow: /admin");
+    expect(body).toContain("Disallow: /api/");
+    expect(body).toContain("Sitemap: https://maktoub.pages.dev/sitemap.xml");
+  });
+
+  it("serves a canonical XML sitemap", async () => {
+    const response = await get("/sitemap.xml");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("application/xml; charset=utf-8");
+    const body = await response.text();
+    expect(body).toContain("<loc>https://maktoub.pages.dev/</loc>");
+    expect(body).toContain("<loc>https://maktoub.pages.dev/write</loc>");
+    expect(body).toContain("<loc>https://maktoub.pages.dev/trend</loc>");
+    expect(body).toContain("<loc>https://maktoub.pages.dev/store</loc>");
+    expect(body).toContain("<priority>1.0</priority>");
+    expect(body).toMatch(/<lastmod>\d{4}-\d{2}-\d{2}<\/lastmod>/);
+  });
+
+  it("keeps admin and API responses out of the index", async () => {
+    const admin = await get("/admin");
+    expect(admin.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    expect(admin.headers.get("cache-control")).toBe("no-store, max-age=0");
+    const adminHtml = await admin.text();
+    expect(adminHtml).toContain('name="robots" content="noindex, nofollow"');
+
+    const api = await get("/api/health");
+    expect(api.headers.get("x-robots-tag")).toBe("noindex, nofollow");
+    expect(api.headers.get("content-security-policy")).toContain("script-src 'self'");
+    expect(api.headers.get("content-security-policy")).not.toContain("unsafe-inline");
+    expect(api.headers.get("content-security-policy")).not.toContain("unsafe-eval");
+  });
+
+  it("injects route-specific SEO, canonical, Open Graph, and JSON-LD on public HTML", async () => {
+    const home = await get("/");
+    expect(home.status).toBe(200);
+    expect(home.headers.get("content-type")).toContain("text/html");
+    const homeHtml = await home.text();
+    expect(homeHtml).toContain("<title>مَكتوب | جدار الرسائل والأمنيات — اكتب رسالتك أو أمنيتك بصمت أو باسمك</title>");
+    expect(homeHtml).toContain('rel="canonical" href="https://maktoub.pages.dev/"');
+    expect(homeHtml).toContain('name="robots" content="index, follow, max-image-preview:large, max-snippet:-1"');
+    expect(homeHtml).toContain('property="og:image" content="https://maktoub.pages.dev/og-maktoub.png"');
+    expect(homeHtml).toContain('name="twitter:card" content="summary_large_image"');
+    expect(homeHtml).toContain('application/ld+json');
+    expect(homeHtml).toContain('"@type":"WebSite"');
+    expect(homeHtml).toContain('"alternateName":"Maktoub"');
+    expect(homeHtml).toContain("مَكتوب — تطوير ابو قحط");
+    expect(homeHtml).toContain("https://maktoub.pages.dev/?q={search_term_string}");
+    expect(home.headers.get("content-security-policy")).toContain("script-src 'self'");
+
+    const store = await get("/store");
+    const storeHtml = await store.text();
+    expect(storeHtml).toContain("<title>مَكتوب | المتجر والمزايا المميزة</title>");
+    expect(storeHtml).toContain('rel="canonical" href="https://maktoub.pages.dev/store"');
+    expect(storeHtml).toContain('property="og:url" content="https://maktoub.pages.dev/store"');
+    expect(storeHtml).toContain("تثبيت الرسالة ٧ أيام");
+    expect(storeHtml).toContain("البطاقة الملكية المذهّبة");
+    expect(storeHtml).toContain("ختم التوقيع الموثّق");
+    expect(storeHtml).toContain("باقة VIP الشاملة");
+    expect(storeHtml).toContain('"priceCurrency":"SAR"');
+  });
+
+  it("serves the web manifest as a static asset", async () => {
+    const response = await get("/manifest.webmanifest");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("application/manifest+json; charset=utf-8");
+    const body = await response.text();
+    expect(body).toContain('"name": "مَكتوب | رسائل وأمنيات"');
+    expect(body).toContain('"short_name": "مَكتوب"');
+    expect(body).toContain('"theme_color": "#0F4C5C"');
+    expect(body).toContain('"background_color": "#FAF7F2"');
+    expect(body).toContain('"lang": "ar"');
+    expect(body).toContain('"dir": "rtl"');
+    expect(body).not.toContain("<!doctype html>");
+  });
+});
