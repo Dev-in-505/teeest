@@ -76,6 +76,20 @@ describe("discoverability endpoints", () => {
     expect(storeHtml).toContain('"priceCurrency":"SAR"');
   });
 
+  it("serves the Google Search Console verification file without redirecting", async () => {
+    const response = await exports.default.fetch("https://saha.test/google1d33acda798bb1fd.html", {
+      headers: { "cf-connecting-ip": `seo-${crypto.randomUUID()}` },
+      redirect: "manual",
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("location")).toBeNull();
+    expect(response.headers.get("content-type")).toBe("text/html");
+    const body = await response.text();
+    expect(body).toBe("google-site-verification: google1d33acda798bb1fd.html");
+    expect(new TextEncoder().encode(body).byteLength).toBe(53);
+    expect(body.endsWith("\n")).toBe(false);
+  });
+
   it("serves the web manifest as a static asset", async () => {
     const response = await get("/manifest.webmanifest");
     expect(response.status).toBe(200);

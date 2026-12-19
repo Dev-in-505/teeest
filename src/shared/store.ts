@@ -20,6 +20,15 @@ export const PERK_CODE_TAGS: Record<StorePerk, string> = {
   seal: "SEAL",
 };
 
+export const DEFAULT_STORE_ORIGIN = "https://maktoub.rmz.gg";
+
+export const DEFAULT_PRODUCT_URLS: Record<StorePerk, string> = {
+  pin: "https://maktoub.rmz.gg/product/tthbyt-alrsal-fy-alsdar-24-saaa-1",
+  royal: "https://maktoub.rmz.gg/product/albtak-almlky-almthhb-6",
+  vip: "https://maktoub.rmz.gg/product/bak-mktob-vip-alshaml-6",
+  seal: "https://maktoub.rmz.gg/product/khtm-altokyaa-almothk-1",
+};
+
 export const STORE_PRODUCTS: Array<{
   perk: StorePerk;
   icon: string;
@@ -27,6 +36,9 @@ export const STORE_PRODUCTS: Array<{
   nameEn: string;
   blurbAr: string;
   blurbEn: string;
+  priceSar: string;
+  badgeAr: string;
+  badgeEn: string;
 }> = [
   {
     perk: "pin",
@@ -35,6 +47,9 @@ export const STORE_PRODUCTS: Array<{
     nameEn: "Pin a letter to the top",
     blurbAr: "تثبيت رسالة أو أمنية أعلى الجدار مع شارة ذهبية لمدة 7 أيام.",
     blurbEn: "Pin a letter or wish to the top of the wall with a golden badge for 7 days.",
+    priceSar: "9",
+    badgeAr: "٧ أيام",
+    badgeEn: "7 days",
   },
   {
     perk: "royal",
@@ -43,6 +58,9 @@ export const STORE_PRODUCTS: Array<{
     nameEn: "Royal gold card",
     blurbAr: "حوّل الرسالة إلى بطاقة ملكية ذهبية لامعة مع تاج موثّق.",
     blurbEn: "Upgrade a letter into a shimmering Royal Gold card with a verified crown.",
+    priceSar: "12",
+    badgeAr: "مذهّبة",
+    badgeEn: "Gold",
   },
   {
     perk: "vip",
@@ -51,6 +69,9 @@ export const STORE_PRODUCTS: Array<{
     nameEn: "Full VIP pack",
     blurbAr: "عضوية VIP على جهازك: إطارات ملكية، شارة أولوية، ثيمات حصرية، و3 تثبيتات.",
     blurbEn: "VIP on this device: royal frames, a priority badge, exclusive themes, and 3 pins.",
+    priceSar: "29",
+    badgeAr: "الأشمل",
+    badgeEn: "Complete",
   },
   {
     perk: "seal",
@@ -59,6 +80,9 @@ export const STORE_PRODUCTS: Array<{
     nameEn: "Wax seal and signature frame",
     blurbAr: "ختم توقيع حصري وإطار خاص لرسالة واحدة.",
     blurbEn: "An exclusive signature seal and frame for one letter.",
+    priceSar: "15",
+    badgeAr: "موثّق",
+    badgeEn: "Verified",
   },
 ];
 
@@ -101,24 +125,24 @@ export function storeLinksFromEnv(env: {
   STORE_VIP_URL?: string;
   STORE_SEAL_URL?: string;
 }): StoreLinks {
-  const url = publicStoreUrl(env.STORE_URL);
-  const pin = publicStoreUrl(env.STORE_PIN_URL) ?? url;
-  const royal = publicStoreUrl(env.STORE_ROYAL_URL) ?? url;
-  const vip = publicStoreUrl(env.STORE_VIP_URL) ?? url;
-  const seal = publicStoreUrl(env.STORE_SEAL_URL) ?? url;
+  const url = publicStoreUrl(env.STORE_URL) ?? DEFAULT_STORE_ORIGIN;
+  const pin = publicStoreUrl(env.STORE_PIN_URL) ?? DEFAULT_PRODUCT_URLS.pin;
+  const royal = publicStoreUrl(env.STORE_ROYAL_URL) ?? DEFAULT_PRODUCT_URLS.royal;
+  const vip = publicStoreUrl(env.STORE_VIP_URL) ?? DEFAULT_PRODUCT_URLS.vip;
+  const seal = publicStoreUrl(env.STORE_SEAL_URL) ?? DEFAULT_PRODUCT_URLS.seal;
   return {
     url,
     pin,
     royal,
     vip,
     seal,
-    ready: Boolean(url || pin || royal || vip || seal),
+    ready: true,
     platform: "rmz",
   };
 }
 
 export function perkBuyUrl(store: StoreLinks, perk: StorePerk): string | null {
-  return store[perk] ?? store.url;
+  return store[perk] ?? store.url ?? DEFAULT_PRODUCT_URLS[perk];
 }
 
 export function normalizeRedeemCode(raw: unknown): string | null {

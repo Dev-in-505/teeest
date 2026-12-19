@@ -5,8 +5,23 @@ const TEXT_HEADERS = {
   "cache-control": "public, max-age=3600",
 };
 
+export const GSC_VERIFICATION_PATH = "/google1d33acda798bb1fd.html";
+export const GSC_VERIFICATION_BODY = "google-site-verification: google1d33acda798bb1fd.html";
+
 export function isSeoFilePath(pathname: string): boolean {
   return pathname === "/robots.txt" || pathname === "/sitemap.xml" || pathname === "/manifest.webmanifest";
+}
+
+export function isGoogleVerificationPath(pathname: string): boolean {
+  return pathname === GSC_VERIFICATION_PATH;
+}
+
+export function googleVerificationResponse(method: string): Response {
+  const headers = new Headers({
+    "content-type": "text/html",
+    "cache-control": "public, max-age=300",
+  });
+  return new Response(method === "HEAD" ? null : GSC_VERIFICATION_BODY, { status: 200, headers });
 }
 
 export function isHtmlDocumentPath(pathname: string): boolean {
