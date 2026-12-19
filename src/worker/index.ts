@@ -1,20 +1,39 @@
 import { publicPaymentUrl, publicStcPayInfo, type PaymentConfig } from "../shared/payments";
 import { storeLinksFromEnv } from "../shared/store";
 import { isWishId } from "../shared/wishes";
-import { hmacSha256Hex, secretsMatch } from "./crypto";
+import { HASH_DOMAINS, domainHash, hmacSha256Hex, readAdminSession, secretsMatch, signAdminSession } from "./crypto";
 import type { Env } from "./env";
 import { AccountHub, GameRoom, Matchmaker } from "./legacy";
-import { applySecurityHeaders, clientIp, isolateRateLimit } from "./security";
-import { readJsonBody, readWebhookBody } from "./validate";
+import { applyCors, applySecurityHeaders, clientIp, csrfRejected, isolateRateLimit } from "./security";
+import {
+  ADMIN_COOKIE,
+  ADMIN_SESSION_TTL_SEC,
+  HttpError,
+  adminSessionCookie,
+  clearAdminSessionCookie,
+  parseCookie,
+  readJsonBody,
+  readOptionalJsonBody,
+  readWebhookBody,
+} from "./validate";
 import { WishWall, wallStub } from "./wish-wall";
 
 export { GameRoom, Matchmaker, AccountHub, WishWall };
 
+const ADMIN_FAIL_MAX = 5;
+const ADMIN_FAIL_WINDOW_MS = 15 * 60_000;
+const REDEEM_FAIL_MAX = 5;
+const REDEEM_FAIL_WINDOW_MS = 15 * 60_000;
+
 function json(data: unknown, status = 200, extra?: HeadersInit): Response {
   const headers = new Headers(extra);
   headers.set("content-type", "application/json; charset=utf-8");
-  headers.set("cache-control", "no-store");
+  headers.set("cache-control", "no-store, max-age=0");
   return new Response(JSON.stringify(data), { status, headers });
+}
+
+function tooMany(retryAfter: number): Response {
+  return json({ ok: false, error: "rate_limited" }, 429, { "retry-after": String(Math.max(1, retryAfter)) });
 }
 
 function paymentConfig(env: Env): PaymentConfig {
@@ -27,10 +46,17 @@ function paymentConfig(env: Env): PaymentConfig {
   };
 }
 
-async function limit(env: Env, request: Request, bucket: string, max: number, windowMs: number): Promise<boolean> {
-  const ip = clientIp(request);
-  if (!isolateRateLimit(`${bucket}:${ip}`, max, windowMs)) return false;
-  return wallStub(env).rateLimit(`${bucket}:${ip}`, max, windowMs);
+async function hashedIp(request: Request): Promise<string> {
+  return domainHash(HASH_DOMAINS.clientIp, clientIp(request));
+}
+
+async function limit(env: Env, request: Request, bucket: string, max: number, windowMs: number): Promise<Response | null> {
+  const ipHash = await hashedIp(request);
+  const isolate = isolateRateLimit(`${bucket}:${ipHash}`, max, windowMs);
+  if (!isolate.ok) return tooMany(isolate.retryAfter);
+  const durable = await wallStub(env).slidingRateLimit(`${bucket}:${ipHash}`, max, windowMs);
+  if (!durable.ok) return tooMany(durable.retryAfter);
+  return null;
 }
 
 function couponCodes(env: Env): string[] {
@@ -57,12 +83,38 @@ function adminCredential(request: Request): string {
   return request.headers.get("x-admin-secret")?.trim() ?? "";
 }
 
+async function adminLocked(env: Env, request: Request): Promise<Response | null> {
+  const ipHash = await hashedIp(request);
+  const state = await wallStub(env).failureState("admin-auth", ipHash, ADMIN_FAIL_MAX, ADMIN_FAIL_WINDOW_MS);
+  if (!state.ok) return tooMany(state.retryAfter);
+  return null;
+}
+
+async function recordAdminFailure(env: Env, request: Request, event: string): Promise<void> {
+  const ipHash = await hashedIp(request);
+  await wallStub(env).recordFailure("admin-auth", ipHash);
+  await wallStub(env).audit(event, ipHash);
+}
+
 async function requireAdmin(request: Request, env: Env): Promise<Response | null> {
   const secret = configuredSecret(env.ADMIN_SECRET);
   if (!secret) return json({ ok: false, error: "admin_unconfigured" }, 503);
+  const locked = await adminLocked(env, request);
+  if (locked) return locked;
+
   const provided = adminCredential(request);
-  if (!provided || !(await secretsMatch(provided, secret))) return json({ ok: false, error: "unauthorized" }, 401);
-  return null;
+  if (provided && (await secretsMatch(provided, secret))) return null;
+
+  const cookie = parseCookie(request.headers.get("cookie"), ADMIN_COOKIE);
+  if (cookie) {
+    const claims = await readAdminSession(secret, cookie);
+    if (claims && (await wallStub(env).adminSessionValid(claims.n))) return null;
+  }
+
+  if (provided || cookie) await recordAdminFailure(env, request, "admin_auth_failed");
+  const after = await adminLocked(env, request);
+  if (after) return after;
+  return json({ ok: false, error: "unauthorized" }, 401);
 }
 
 async function verifyWebhook(request: Request, env: Env, raw: string): Promise<Response | null> {
@@ -81,17 +133,29 @@ async function verifyWebhook(request: Request, env: Env, raw: string): Promise<R
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     try {
+      if (request.method === "OPTIONS" && new URL(request.url).pathname.startsWith("/api/")) {
+        const headers = new Headers();
+        applyCors(headers, request);
+        headers.set("cache-control", "no-store, max-age=0");
+        return applySecurityHeaders(new Response(null, { status: 204, headers }), request);
+      }
       const response = await handle(request, env);
-      return applySecurityHeaders(response);
+      return applySecurityHeaders(response, request);
     } catch (error) {
+      if (error instanceof HttpError) {
+        const extra = error.retryAfter ? { "retry-after": String(error.retryAfter) } : undefined;
+        return applySecurityHeaders(json({ ok: false, error: error.code }, error.status, extra), request);
+      }
       console.error(JSON.stringify({ msg: "unhandled", error: error instanceof Error ? error.message : "unknown" }));
-      return applySecurityHeaders(json({ ok: false, error: "server_error" }, 500));
+      return applySecurityHeaders(json({ ok: false, error: "server_error" }, 500), request);
     }
   },
 } satisfies ExportedHandler<Env>;
 
 async function handle(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
+
+  if (csrfRejected(request)) return json({ ok: false, error: "forbidden_origin" }, 403);
 
   if (url.pathname === "/api/health") {
     return json({ ok: true, service: "saha-arcade", version: "3.0.0", app: "wishes-wall" });
@@ -121,8 +185,10 @@ async function handle(request: Request, env: Env): Promise<Response> {
   }
 
   if (url.pathname === "/api/wishes" && request.method === "POST") {
-    if (!(await limit(env, request, "wish-create", 6, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const limited = await limit(env, request, "wish-create", 6, 10 * 60_000);
+    if (limited) return limited;
     const body = await readJsonBody(request);
+    const ipHash = await hashedIp(request);
     const created = await wallStub(env).createWish({
       text: body.text,
       authorName: body.authorName,
@@ -141,7 +207,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
       quizAnswer: body.quizAnswer,
       deviceId: request.headers.get("x-device-id") || body.deviceId,
       vipToken: request.headers.get("x-vip-token") || body.vipToken,
-      actorKey: `ip:${clientIp(request)}`,
+      actorKey: `ip:${ipHash}`,
     });
     if (!created.ok) return json({ ok: false, error: created.error }, created.error === "duplicate" ? 409 : 400);
     return json({ ok: true, wish: created.wish, deleteToken: created.deleteToken, total: created.total });
@@ -160,7 +226,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
   }
 
   if (url.pathname === "/api/vip/check" && request.method === "POST") {
-    if (!(await limit(env, request, "vip-check", 12, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const limited = await limit(env, request, "vip-check", 12, 10 * 60_000);
+    if (limited) return limited;
     const body = await readJsonBody(request);
     const checked = await wallStub(env).checkCoupon(body.code, couponCodes(env));
     if (!checked.ok) return json({ ok: false, error: checked.error }, 400);
@@ -168,7 +235,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
   }
 
   if (url.pathname === "/api/vip/redeem" && request.method === "POST") {
-    if (!(await limit(env, request, "vip-redeem", 6, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const limited = await limit(env, request, "vip-redeem", 6, 10 * 60_000);
+    if (limited) return limited;
     const body = await readJsonBody(request);
     const redeemed = await wallStub(env).redeemCoupon(body, couponCodes(env));
     if (!redeemed.ok) return json({ ok: false, error: redeemed.error }, 400);
@@ -176,7 +244,11 @@ async function handle(request: Request, env: Env): Promise<Response> {
   }
 
   if (url.pathname === "/api/store/redeem" && request.method === "POST") {
-    if (!(await limit(env, request, "store-redeem", 8, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const ipHash = await hashedIp(request);
+    const locked = await wallStub(env).failureState("store-redeem", ipHash, REDEEM_FAIL_MAX, REDEEM_FAIL_WINDOW_MS);
+    if (!locked.ok) return tooMany(locked.retryAfter);
+    const limited = await limit(env, request, "store-redeem", 8, 10 * 60_000);
+    if (limited) return limited;
     const body = await readJsonBody(request);
     const redeemed = await wallStub(env).redeemStoreCode({
       code: body.code,
@@ -184,8 +256,12 @@ async function handle(request: Request, env: Env): Promise<Response> {
       vipToken: body.vipToken,
     });
     if (!redeemed.ok) {
-      const status = redeemed.error === "wish_required" || redeemed.error === "not_found" ? 400 : 400;
-      return json({ ok: false, error: redeemed.error }, status);
+      if (redeemed.error === "invalid_code" || redeemed.error === "bad_code") {
+        await wallStub(env).recordFailure("store-redeem", ipHash);
+        const after = await wallStub(env).failureState("store-redeem", ipHash, REDEEM_FAIL_MAX, REDEEM_FAIL_WINDOW_MS);
+        if (!after.ok) return tooMany(after.retryAfter);
+      }
+      return json({ ok: false, error: redeemed.error }, 400);
     }
     return json({
       ok: true,
@@ -198,7 +274,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
   }
 
   if (url.pathname === "/api/store/vip" && request.method === "POST") {
-    if (!(await limit(env, request, "store-vip", 12, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const limited = await limit(env, request, "store-vip", 12, 10 * 60_000);
+    if (limited) return limited;
     const body = await readJsonBody(request);
     const used = await wallStub(env).useVipPerk({
       vipToken: request.headers.get("x-vip-token") || body.vipToken,
@@ -210,7 +287,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
   }
 
   if ((url.pathname === "/api/store/webhook" || url.pathname === "/api/webhooks/rmz") && request.method === "POST") {
-    if (!(await limit(env, request, "store-webhook", 40, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const limited = await limit(env, request, "store-webhook", 40, 10 * 60_000);
+    if (limited) return limited;
     const payload = await readWebhookBody(request);
     if (!payload) return json({ ok: false, error: "bad_body" }, 400);
     const denied = await verifyWebhook(request, env, payload.raw);
@@ -223,17 +301,62 @@ async function handle(request: Request, env: Env): Promise<Response> {
     return json(minted);
   }
 
+  if (url.pathname === "/api/admin/login" && request.method === "POST") {
+    const secret = configuredSecret(env.ADMIN_SECRET);
+    if (!secret) return json({ ok: false, error: "admin_unconfigured" }, 503);
+    const locked = await adminLocked(env, request);
+    if (locked) return locked;
+    const limited = await limit(env, request, "admin-login", 10, 15 * 60_000);
+    if (limited) return limited;
+    const body = await readJsonBody(request);
+    const provided = typeof body.secret === "string" ? body.secret : adminCredential(request);
+    if (!provided || !(await secretsMatch(provided, secret))) {
+      await recordAdminFailure(env, request, "admin_login_failed");
+      const after = await adminLocked(env, request);
+      if (after) return after;
+      return json({ ok: false, error: "unauthorized" }, 401);
+    }
+    const session = await signAdminSession(secret, ADMIN_SESSION_TTL_SEC * 1000);
+    await wallStub(env).createAdminSession(session.id, session.exp);
+    await wallStub(env).audit("admin_login", await hashedIp(request));
+    return json({ ok: true }, 200, { "set-cookie": adminSessionCookie(session.token, request, ADMIN_SESSION_TTL_SEC) });
+  }
+
+  if (url.pathname === "/api/admin/logout" && request.method === "POST") {
+    const secret = configuredSecret(env.ADMIN_SECRET);
+    const cookie = parseCookie(request.headers.get("cookie"), ADMIN_COOKIE);
+    if (secret && cookie) {
+      const claims = await readAdminSession(secret, cookie);
+      if (claims) await wallStub(env).revokeAdminSession(claims.n);
+    }
+    await wallStub(env).audit("admin_logout", await hashedIp(request));
+    return json({ ok: true }, 200, { "set-cookie": clearAdminSessionCookie(request) });
+  }
+
+  if (url.pathname === "/api/admin/session" && request.method === "GET") {
+    const secret = configuredSecret(env.ADMIN_SECRET);
+    if (!secret) return json({ ok: false, error: "admin_unconfigured" }, 503);
+    const provided = adminCredential(request);
+    const cookie = parseCookie(request.headers.get("cookie"), ADMIN_COOKIE);
+    if (!provided && !cookie) return json({ ok: true, authenticated: false });
+    const denied = await requireAdmin(request, env);
+    if (denied) return denied;
+    return json({ ok: true, authenticated: true });
+  }
+
   if (url.pathname === "/api/admin/codes" && request.method === "GET") {
     const denied = await requireAdmin(request, env);
     if (denied) return denied;
-    if (!(await limit(env, request, "admin", 30, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const limited = await limit(env, request, "admin-read", 30, 10 * 60_000);
+    if (limited) return limited;
     return json({ ok: true, ...(await wallStub(env).listCodes(url.searchParams.get("perk"))) });
   }
 
   if (url.pathname === "/api/admin/codes" && request.method === "POST") {
     const denied = await requireAdmin(request, env);
     if (denied) return denied;
-    if (!(await limit(env, request, "admin", 20, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const limited = await limit(env, request, "admin-write", 20, 10 * 60_000);
+    if (limited) return limited;
     const body = await readJsonBody(request);
     const generated = await wallStub(env).generateCodes({
       perk: body.perk,
@@ -244,20 +367,25 @@ async function handle(request: Request, env: Env): Promise<Response> {
       source: "admin",
     });
     if (!generated.ok) return json({ ok: false, error: generated.error }, 400);
+    await wallStub(env).audit("admin_codes_generated", await hashedIp(request), generated.perk);
     return json({ ok: true, perk: generated.perk, codes: generated.codes, expiresAt: generated.expiresAt });
   }
 
   if (url.pathname === "/api/admin/codes/revoke" && request.method === "POST") {
     const denied = await requireAdmin(request, env);
     if (denied) return denied;
+    const limited = await limit(env, request, "admin-write", 20, 10 * 60_000);
+    if (limited) return limited;
     const body = await readJsonBody(request);
-    const revoked = await wallStub(env).revokeCodes(body.codes);
+    const revoked = await wallStub(env).revokeCodes(body);
     if (!revoked.ok) return json({ ok: false, error: revoked.error }, 400);
+    await wallStub(env).audit("admin_codes_revoked", await hashedIp(request), String(revoked.revoked));
     return json({ ok: true, revoked: revoked.revoked });
   }
 
   if (url.pathname === "/api/support" && request.method === "POST") {
-    if (!(await limit(env, request, "support", 6, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const limited = await limit(env, request, "support", 6, 10 * 60_000);
+    if (limited) return limited;
     const body = await readJsonBody(request);
     const saved = await wallStub(env).support(body.kind, body.text);
     if (!saved.ok) return json({ ok: false, error: saved.error }, 400);
@@ -265,7 +393,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
   }
 
   if (url.pathname === "/api/codes/reply" && request.method === "POST") {
-    if (!(await limit(env, request, "code-reply", 12, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const limited = await limit(env, request, "code-reply", 12, 10 * 60_000);
+    if (limited) return limited;
     const body = await readJsonBody(request);
     const created = await wallStub(env).createPrivateReply(body.code, body.text);
     if (!created.ok) return json({ ok: false, error: created.error }, created.error === "not_found" ? 404 : 400);
@@ -279,7 +408,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
   }
 
   if (url.pathname === "/api/wishes/delete-by-token" && request.method === "POST") {
-    if (!(await limit(env, request, "wish-delete", 20, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const limited = await limit(env, request, "wish-delete", 20, 10 * 60_000);
+    if (limited) return limited;
     const body = await readJsonBody(request);
     const deleted = await wallStub(env).deleteWishByToken(deleteTokenFrom(request, body));
     if (!deleted.ok) {
@@ -309,7 +439,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
     }
 
     if (!replyId && request.method === "POST") {
-      if (!(await limit(env, request, "wish-reply", 12, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+      const limited = await limit(env, request, "wish-reply", 12, 10 * 60_000);
+      if (limited) return limited;
       const body = await readJsonBody(request);
       const created = await wallStub(env).createReply(wishId, {
         text: body.text,
@@ -321,6 +452,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
     }
 
     if (replyId && request.method === "POST" && url.searchParams.get("hide") === "1") {
+      const limited = await limit(env, request, "wish-reply-hide", 20, 10 * 60_000);
+      if (limited) return limited;
       const body = await readJsonBody(request);
       const hidden = await wallStub(env).hideReply(wishId, replyId, deleteTokenFrom(request, body));
       if (!hidden.ok) {
@@ -331,8 +464,9 @@ async function handle(request: Request, env: Env): Promise<Response> {
     }
 
     if (replyId && request.method === "DELETE") {
-      if (!(await limit(env, request, "wish-delete", 20, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
-      const body = request.headers.get("content-type")?.includes("application/json") ? await readJsonBody(request) : {};
+      const limited = await limit(env, request, "wish-delete", 20, 10 * 60_000);
+      if (limited) return limited;
+      const body = await readOptionalJsonBody(request);
       const deleted = await wallStub(env).deleteReply(wishId, replyId, deleteTokenFrom(request, body));
       if (!deleted.ok) {
         const status = deleted.error === "not_found" ? 404 : deleted.error === "forbidden" ? 403 : 400;
@@ -346,8 +480,9 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (likeMatch && request.method === "POST") {
     const wishId = decodeURIComponent(likeMatch[1] ?? "");
     if (!isWishId(wishId)) return json({ ok: false, error: "bad_id" }, 400);
-    if (!(await limit(env, request, "wish-like", 40, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
-    const liked = await wallStub(env).likeWish(wishId, `ip:${clientIp(request)}`);
+    const limited = await limit(env, request, "wish-like", 40, 10 * 60_000);
+    if (limited) return limited;
+    const liked = await wallStub(env).likeWish(wishId, `ip:${await hashedIp(request)}`);
     if (!liked.ok) return json({ ok: false, error: liked.error }, 404);
     return json({ ok: true, id: liked.id, likes: liked.likes });
   }
@@ -356,7 +491,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (hintMatch && request.method === "POST") {
     const wishId = decodeURIComponent(hintMatch[1] ?? "");
     if (!isWishId(wishId)) return json({ ok: false, error: "bad_id" }, 400);
-    if (!(await limit(env, request, "wish-hint", 20, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const limited = await limit(env, request, "wish-hint", 20, 10 * 60_000);
+    if (limited) return limited;
     const body = await readJsonBody(request);
     const unlocked = await wallStub(env).unlockHint(wishId, body.guess);
     if (!unlocked.ok) {
@@ -370,7 +506,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (quizMatch && request.method === "POST") {
     const wishId = decodeURIComponent(quizMatch[1] ?? "");
     if (!isWishId(wishId)) return json({ ok: false, error: "bad_id" }, 400);
-    if (!(await limit(env, request, "wish-quiz", 20, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const limited = await limit(env, request, "wish-quiz", 20, 10 * 60_000);
+    if (limited) return limited;
     const body = await readJsonBody(request);
     const answered = await wallStub(env).answerQuiz(wishId, body.answer);
     if (!answered.ok) return json({ ok: false, error: answered.error }, answered.error === "not_found" ? 404 : 400);
@@ -381,7 +518,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
   if (reportMatch && request.method === "POST") {
     const wishId = decodeURIComponent(reportMatch[1] ?? "");
     if (!isWishId(wishId)) return json({ ok: false, error: "bad_id" }, 400);
-    if (!(await limit(env, request, "wish-report", 12, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const limited = await limit(env, request, "wish-report", 12, 10 * 60_000);
+    if (limited) return limited;
     const body = await readJsonBody(request);
     const reported = await wallStub(env).report("wish", wishId, body.reason);
     if (!reported.ok) return json({ ok: false, error: reported.error }, 404);
@@ -393,7 +531,8 @@ async function handle(request: Request, env: Env): Promise<Response> {
     const wishId = decodeURIComponent(replyReportMatch[1] ?? "");
     const replyId = decodeURIComponent(replyReportMatch[2] ?? "");
     if (!isWishId(wishId) || !isWishId(replyId)) return json({ ok: false, error: "bad_id" }, 400);
-    if (!(await limit(env, request, "reply-report", 12, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const limited = await limit(env, request, "reply-report", 12, 10 * 60_000);
+    if (limited) return limited;
     const body = await readJsonBody(request);
     const reported = await wallStub(env).report("reply", replyId, body.reason);
     if (!reported.ok) return json({ ok: false, error: reported.error }, 404);
@@ -412,8 +551,9 @@ async function handle(request: Request, env: Env): Promise<Response> {
     }
 
     if (request.method === "DELETE") {
-      if (!(await limit(env, request, "wish-delete", 20, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
-      const body = request.headers.get("content-type")?.includes("application/json") ? await readJsonBody(request) : {};
+      const limited = await limit(env, request, "wish-delete", 20, 10 * 60_000);
+      if (limited) return limited;
+      const body = await readOptionalJsonBody(request);
       const deleted = await wallStub(env).deleteWish(wishId, deleteTokenFrom(request, body));
       if (!deleted.ok) {
         const status = deleted.error === "not_found" ? 404 : deleted.error === "forbidden" ? 403 : 400;
@@ -427,5 +567,11 @@ async function handle(request: Request, env: Env): Promise<Response> {
     return json({ ok: false, error: "not_found" }, 404);
   }
 
-  return env.ASSETS.fetch(request);
+  const asset = await env.ASSETS.fetch(request);
+  if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) {
+    const headers = new Headers(asset.headers);
+    headers.set("cache-control", "no-store, max-age=0");
+    return new Response(asset.body, { status: asset.status, statusText: asset.statusText, headers });
+  }
+  return asset;
 }

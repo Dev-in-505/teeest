@@ -1,6 +1,19 @@
 const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"]);
-const MAX_BODY_BYTES = 8_192;
+export const MAX_BODY_BYTES = 16_384;
 const MAX_WEBHOOK_BYTES = 65_536;
+
+export class HttpError extends Error {
+  status: number;
+  code: string;
+  retryAfter?: number;
+
+  constructor(status: number, code: string, retryAfter?: number) {
+    super(code);
+    this.status = status;
+    this.code = code;
+    this.retryAfter = retryAfter;
+  }
+}
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -19,11 +32,17 @@ export function stripDangerousKeys(value: unknown, depth = 0): unknown {
   return out;
 }
 
+export function jsonContentType(request: Request): boolean {
+  const header = request.headers.get("content-type") ?? "";
+  return header.toLowerCase().split(";")[0]?.trim() === "application/json";
+}
+
 export async function readRawBody(request: Request, maxBytes = MAX_BODY_BYTES): Promise<string | null> {
   const length = Number(request.headers.get("content-length") ?? "0");
   if (Number.isFinite(length) && length > maxBytes) return null;
   const raw = await request.text();
-  if (raw.length > maxBytes) return null;
+  const bytes = new TextEncoder().encode(raw).byteLength;
+  if (bytes > maxBytes) return null;
   return raw;
 }
 
@@ -37,10 +56,33 @@ export function parseJsonObject(raw: string): Record<string, unknown> {
   }
 }
 
-export async function readJsonBody(request: Request): Promise<Record<string, unknown>> {
+export async function readJsonBody(request: Request, options?: { required?: boolean }): Promise<Record<string, unknown>> {
+  const required = options?.required !== false;
+  const lengthHeader = request.headers.get("content-length");
+  const length = Number(lengthHeader ?? "0");
+  if (Number.isFinite(length) && length > MAX_BODY_BYTES) throw new HttpError(413, "payload_too_large");
+
+  if (required && !jsonContentType(request)) {
+    const rawPeek = lengthHeader === "0" || request.body == null ? "" : null;
+    if (rawPeek === "") return {};
+    throw new HttpError(415, "unsupported_media_type");
+  }
+
   const raw = await readRawBody(request, MAX_BODY_BYTES);
-  if (raw == null) return {};
+  if (raw == null) throw new HttpError(413, "payload_too_large");
+  if (!raw) return {};
+  if (!jsonContentType(request) && required) throw new HttpError(415, "unsupported_media_type");
   return parseJsonObject(raw);
+}
+
+export async function readOptionalJsonBody(request: Request): Promise<Record<string, unknown>> {
+  const type = request.headers.get("content-type");
+  if (!type) {
+    const raw = await readRawBody(request, MAX_BODY_BYTES);
+    if (raw == null) throw new HttpError(413, "payload_too_large");
+    return {};
+  }
+  return readJsonBody(request);
 }
 
 export async function readWebhookBody(request: Request): Promise<{ raw: string; body: Record<string, unknown> } | null> {
@@ -65,6 +107,19 @@ export function parseCookie(header: string | null, name: string): string | null 
     return decodeURIComponent(part.slice(idx + 1).trim());
   }
   return null;
+}
+
+export const ADMIN_COOKIE = "maktoub_admin";
+export const ADMIN_SESSION_TTL_SEC = 30 * 60;
+
+export function adminSessionCookie(value: string, request: Request, maxAgeSec: number): string {
+  const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
+  return `${ADMIN_COOKIE}=${encodeURIComponent(value)}; HttpOnly${secure}; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}`;
+}
+
+export function clearAdminSessionCookie(request: Request): string {
+  const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
+  return `${ADMIN_COOKIE}=; HttpOnly${secure}; SameSite=Strict; Path=/; Max-Age=0`;
 }
 
 export function sessionCookie(value: string, request: Request, maxAgeSec: number): string {

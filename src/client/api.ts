@@ -116,6 +116,7 @@ export async function createWish(input: {
   return parse(
     await fetch("/api/wishes", {
       method: "POST",
+      credentials: "same-origin",
       headers: {
         "content-type": "application/json",
         ...deviceHeaders(),
@@ -127,7 +128,12 @@ export async function createWish(input: {
 }
 
 export async function likeWish(id: string): Promise<{ id: string; likes: number }> {
-  return parse(await fetch(`/api/wishes/${encodeURIComponent(id)}/like`, { method: "POST" }));
+  return parse(
+    await fetch(`/api/wishes/${encodeURIComponent(id)}/like`, {
+      method: "POST",
+      credentials: "same-origin",
+    }),
+  );
 }
 
 export async function deleteWish(id: string, deleteToken: string): Promise<{ id: string; total: number }> {
@@ -321,37 +327,61 @@ export async function useVipPerk(input: { vipToken: string; wishId: string; acti
   );
 }
 
-function adminHeaders(secret: string): HeadersInit {
-  return { "content-type": "application/json", authorization: `Bearer ${secret}` };
+function adminFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  if (init.body && !headers.has("content-type")) headers.set("content-type", "application/json");
+  return fetch(path, { ...init, headers, credentials: "same-origin" });
 }
 
-export async function fetchAdminCodes(secret: string, perk?: string): Promise<{
+export async function loginAdmin(secret: string): Promise<void> {
+  await parse(
+    await adminFetch("/api/admin/login", {
+      method: "POST",
+      body: JSON.stringify({ secret }),
+    }),
+  );
+}
+
+export async function logoutAdmin(): Promise<void> {
+  await parse(await adminFetch("/api/admin/logout", { method: "POST" }));
+}
+
+export async function fetchAdminSession(): Promise<boolean> {
+  try {
+    const data = await parse<{ ok: true; authenticated?: boolean }>(await adminFetch("/api/admin/session"));
+    return data.authenticated !== false;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchAdminCodes(perk?: string): Promise<{
   stats: { total: number; redeemed: number; active: number; revoked: number };
-  unused: Array<{ code: string; perk: StorePerk; expiresAt: number | null; maxUses: number; usedCount: number }>;
+  unused: Array<{ id: string; code: string; preview: string; perk: StorePerk; expiresAt: number | null; maxUses: number; usedCount: number }>;
 }> {
   const search = perk ? `?perk=${encodeURIComponent(perk)}` : "";
-  return parse(await fetch(`/api/admin/codes${search}`, { headers: adminHeaders(secret) }));
+  return parse(await adminFetch(`/api/admin/codes${search}`));
 }
 
-export async function generateAdminCodes(
-  secret: string,
-  input: { perk: StorePerk; count: number; expiresInDays?: number; maxUses?: number },
-): Promise<{ perk: StorePerk; codes: string[]; expiresAt: number | null }> {
+export async function generateAdminCodes(input: {
+  perk: StorePerk;
+  count: number;
+  expiresInDays?: number;
+  maxUses?: number;
+}): Promise<{ perk: StorePerk; codes: string[]; expiresAt: number | null }> {
   return parse(
-    await fetch("/api/admin/codes", {
+    await adminFetch("/api/admin/codes", {
       method: "POST",
-      headers: adminHeaders(secret),
       body: JSON.stringify(input),
     }),
   );
 }
 
-export async function revokeAdminCodes(secret: string, codes: string[]): Promise<{ revoked: number }> {
+export async function revokeAdminCodes(input: { codes?: string[]; ids?: string[] }): Promise<{ revoked: number }> {
   return parse(
-    await fetch("/api/admin/codes/revoke", {
+    await adminFetch("/api/admin/codes/revoke", {
       method: "POST",
-      headers: adminHeaders(secret),
-      body: JSON.stringify({ codes }),
+      body: JSON.stringify(input),
     }),
   );
 }
