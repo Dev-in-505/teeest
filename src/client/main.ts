@@ -43,7 +43,8 @@ import {
 } from "./api";
 import { t, type Lang } from "./i18n";
 import { SITE_ORIGIN, seoForPath } from "../shared/seo";
-import { downloadWishCard } from "./share-card";
+import { buildBioLink, hasLuxuryPerk, parseWriteQuery, type BioLinkMode } from "../shared/bio-link";
+import { shareWishCard } from "./share-card";
 
 const TOKENS_KEY = "saha_wish_tokens";
 const REPLY_TOKENS_KEY = "saha_reply_tokens";
@@ -137,6 +138,10 @@ const state = {
   quizQuestion: "",
   quizAnswer: "",
   withReplyCode: false,
+  shareOpen: false,
+  bioMode: "name" as BioLinkMode,
+  bioValue: "",
+  shimmered: new Set<string>(),
 };
 
 let duaTimer = 0;
@@ -392,7 +397,10 @@ function renderTopbar(): HTMLElement {
   shareBtn.type = "button";
   shareBtn.setAttribute("aria-label", copy.shareSite);
   shareBtn.append(icon('<circle cx="18" cy="5" r="2.4"/><circle cx="6" cy="12" r="2.4"/><circle cx="18" cy="19" r="2.4"/><path d="m8.2 13.2 7.6 4.1M15.8 6.7 8.2 10.8"/>'));
-  shareBtn.addEventListener("click", () => void shareSite());
+  shareBtn.addEventListener("click", () => {
+    state.shareOpen = true;
+    render();
+  });
   const langBtn = el("button", "lang-btn", copy.language);
   langBtn.type = "button";
   langBtn.setAttribute("aria-label", state.lang === "ar" ? "English" : "العربية");
@@ -406,19 +414,23 @@ function renderTopbar(): HTMLElement {
   return bar;
 }
 
-async function shareSite(): Promise<void> {
+async function copyText(value: string): Promise<void> {
+  await navigator.clipboard.writeText(value);
+  toast(t(state.lang).copied);
+}
+
+async function shareUrl(url: string): Promise<void> {
   const copy = t(state.lang);
-  const url = location.href;
   try {
     if (navigator.share) await navigator.share({ title: copy.brand, url });
-    else {
-      await navigator.clipboard.writeText(url);
-      toast(copy.copied);
-    }
+    else await copyText(url);
   } catch {
-    await navigator.clipboard.writeText(url);
-    toast(copy.copied);
+    await copyText(url);
   }
+}
+
+function currentBioLink(): string {
+  return buildBioLink(state.bioMode, state.bioValue);
 }
 
 function postcardArt(): SVGSVGElement {
@@ -630,19 +642,16 @@ function renderLetterEnvelope(wish: PublicWish): HTMLElement {
   preview.type = "button";
   preview.setAttribute("aria-label", copy.openLetter);
   preview.addEventListener("click", () => {
-    state.opened.add(wish.id);
-    render();
+    openLetter(wish);
   });
-  const sheet = el("div", `letter-sheet${wish.isRoyal || wish.vipBadge ? " royal vip" : ""}`);
+  const sheet = el("div", `letter-sheet${wish.isRoyal || wish.vipBadge ? " royal vip" : ""}${wish.sealStyle ? " seal" : ""}`);
+  applyLuxuryShimmer(wish, sheet, open);
   sheet.append(renderLetterBody(wish));
   pack.append(preview, sheet);
   wrap.append(pack);
   wrap.addEventListener("click", (event) => {
     if ((event.target as HTMLElement).closest("button, a, textarea, input")) return;
-    if (!state.opened.has(wish.id)) {
-      state.opened.add(wish.id);
-      render();
-    }
+    if (!state.opened.has(wish.id)) openLetter(wish);
   });
   return wrap;
 }
@@ -681,9 +690,9 @@ function renderLetterBody(wish: PublicWish): HTMLElement {
   const replyBtn = el("button", "icon-action", `${copy.replies} ${localeDigits(wish.replyCount)}`);
   replyBtn.type = "button";
   replyBtn.addEventListener("click", () => void toggleReplies(wish.id));
-  const shareBtn = el("button", "icon-action", copy.shareLetter);
+  const shareBtn = el("button", "icon-action", copy.shareImage);
   shareBtn.type = "button";
-  shareBtn.addEventListener("click", () => void downloadWishCard(wish, state.lang, authorLabel(wish)));
+  shareBtn.addEventListener("click", () => void shareLetterImage(wish));
   const copyBtn = el("button", "icon-action", copy.share);
   copyBtn.type = "button";
   copyBtn.addEventListener("click", async () => {
@@ -739,13 +748,7 @@ function renderCompose(): HTMLElement {
     });
     const shareBtn = el("button", "ghost", copy.shareSite);
     shareBtn.type = "button";
-    shareBtn.addEventListener("click", async () => {
-      if (navigator.share) await navigator.share({ title: copy.brand, url: state.sentShare });
-      else {
-        await navigator.clipboard.writeText(state.sentShare);
-        toast(copy.copied);
-      }
-    });
+    shareBtn.addEventListener("click", () => void shareUrl(state.sentShare));
     const home = el("button", "outline", copy.backHome);
     home.type = "button";
     home.addEventListener("click", () => {
@@ -757,7 +760,11 @@ function renderCompose(): HTMLElement {
   }
 
   const panel = el("section", "page-card");
-  panel.append(el("h1", "", copy.writeToSomeone), el("p", "hint", copy.composeHint));
+  const namedTarget =
+    state.composeMode === "name" ? state.composeRecipient.trim() : state.composeHandle.trim().replace(/^@+/, "");
+  const heading = el("h1");
+  fillWriteHeading(heading, namedTarget);
+  panel.append(heading, el("p", "hint", copy.composeHint));
   const modes = el("div", "search-modes");
   const byName = el("button", state.composeMode === "name" ? "active" : "", copy.byName);
   const byHandle = el("button", state.composeMode === "handle" ? "active" : "", copy.byHandle);
@@ -774,11 +781,15 @@ function renderCompose(): HTMLElement {
   const recipient = el("input");
   recipient.type = "text";
   recipient.maxLength = 50;
+  recipient.dir = state.composeMode === "handle" ? "ltr" : "rtl";
   recipient.placeholder = state.composeMode === "name" ? copy.searchName : copy.searchHandle;
   recipient.value = state.composeMode === "name" ? state.composeRecipient : state.composeHandle;
   recipient.addEventListener("input", () => {
     if (state.composeMode === "name") state.composeRecipient = recipient.value;
     else state.composeHandle = recipient.value.replace(/^@+/, "");
+    const liveTarget =
+      state.composeMode === "name" ? state.composeRecipient.trim() : state.composeHandle.trim().replace(/^@+/, "");
+    fillWriteHeading(heading, liveTarget);
     saveDraft();
   });
   const paper = el("div", "compose-paper");
@@ -883,6 +894,19 @@ function renderCompose(): HTMLElement {
   return panel;
 }
 
+function fillWriteHeading(heading: HTMLElement, target: string): void {
+  const copy = t(state.lang);
+  heading.replaceChildren();
+  if (!target) {
+    heading.textContent = copy.writeToSomeone;
+    return;
+  }
+  heading.append(document.createTextNode(`${copy.writeToNamed} `));
+  const name = el("bdi", "", state.composeMode === "handle" ? `@${target.replace(/^@+/, "")}` : target);
+  if (state.composeMode === "handle" || /[A-Za-z0-9._]/.test(target)) name.setAttribute("dir", "ltr");
+  heading.append(name);
+}
+
 function field(placeholder: string, value: string, onInput: (value: string) => void, type = "text"): HTMLInputElement {
   const input = el("input");
   input.type = type;
@@ -892,8 +916,35 @@ function field(placeholder: string, value: string, onInput: (value: string) => v
   return input;
 }
 
+function openLetter(wish: PublicWish): void {
+  state.opened.add(wish.id);
+  render();
+}
+
+function applyLuxuryShimmer(wish: PublicWish, node: HTMLElement, visible: boolean): void {
+  if (!visible || !hasLuxuryPerk(wish) || state.shimmered.has(wish.id)) return;
+  state.shimmered.add(wish.id);
+  node.classList.add("gold-shimmer");
+}
+
+async function shareLetterImage(wish: PublicWish): Promise<void> {
+  const copy = t(state.lang);
+  try {
+    const result = await shareWishCard(wish, state.lang, authorLabel(wish));
+    if (result === "shared") toast(copy.imageShared);
+    else if (result === "downloaded") toast(copy.imageSaved);
+    else if (result === "failed") toast(copy.error);
+  } catch {
+    toast(copy.error);
+  }
+}
+
 function renderWishCard(wish: PublicWish): HTMLElement {
-  const card = el("article", `wish-card${wish.isPinned ? " pinned" : ""}${wish.isRoyal ? " royal-card" : ""}`);
+  const card = el(
+    "article",
+    `wish-card${wish.isPinned ? " pinned" : ""}${wish.isRoyal ? " royal-card" : ""}${wish.vipBadge ? " vip-card" : ""}${wish.sealStyle ? " seal-card" : ""}`,
+  );
+  applyLuxuryShimmer(wish, card, true);
   card.append(renderLetterBody(wish));
   return card;
 }
@@ -1354,11 +1405,73 @@ function renderSupportModal(): HTMLElement {
 function renderShareModal(): HTMLElement {
   const copy = t(state.lang);
   const { overlay: node, card } = overlay("share-modal");
-  card.append(el("h3", "", copy.shareSite), el("p", "hint", location.origin));
-  const share = el("button", "solid", copy.shareSite);
-  share.type = "button";
-  share.addEventListener("click", () => void shareSite());
-  card.append(share);
+  node.classList.add("share-modal");
+  if (state.shareOpen) node.classList.add("open");
+  const closeShare = () => {
+    state.shareOpen = false;
+    node.classList.remove("open");
+  };
+  node.addEventListener("click", (event) => {
+    if (event.target === node) closeShare();
+  });
+
+  const head = el("div", "spread");
+  head.append(el("h3", "", copy.shareSite));
+  const close = el("button", "text-link", copy.close);
+  close.type = "button";
+  close.addEventListener("click", closeShare);
+  head.append(close);
+
+  const bio = el("section", "share-section");
+  bio.append(el("h4", "", copy.bioLinkTitle), el("p", "hint", copy.bioLinkHint));
+  const modes = el("div", "search-modes");
+  const byName = el("button", state.bioMode === "name" ? "active" : "", copy.byName);
+  const byHandle = el("button", state.bioMode === "handle" ? "active" : "", copy.byHandle);
+  byName.type = byHandle.type = "button";
+  byName.addEventListener("click", () => {
+    state.bioMode = "name";
+    render();
+  });
+  byHandle.addEventListener("click", () => {
+    state.bioMode = "handle";
+    render();
+  });
+  modes.append(byName, el("span", "", "|"), byHandle);
+  const input = el("input");
+  input.type = "text";
+  input.maxLength = state.bioMode === "handle" ? 31 : 50;
+  input.dir = state.bioMode === "handle" ? "ltr" : "rtl";
+  input.placeholder = state.bioMode === "name" ? copy.searchName : copy.searchHandle;
+  input.value = state.bioValue;
+  const preview = el("p", "bio-link-preview", currentBioLink());
+  preview.dir = "ltr";
+  input.addEventListener("input", () => {
+    state.bioValue = input.value;
+    preview.textContent = currentBioLink();
+  });
+  const bioActions = el("div", "share-actions");
+  const copyBio = el("button", "solid", copy.copyBioLink);
+  copyBio.type = "button";
+  copyBio.addEventListener("click", () => void copyText(currentBioLink()));
+  const shareBio = el("button", "outline", copy.shareAction);
+  shareBio.type = "button";
+  shareBio.addEventListener("click", () => void shareUrl(currentBioLink()));
+  bioActions.append(copyBio, shareBio);
+  bio.append(modes, input, el("p", "hint", copy.bioLinkLive), preview, bioActions);
+
+  const site = el("section", "share-section");
+  site.append(el("h4", "", copy.shareSiteSection), el("p", "hint", copy.shareSiteHint), el("p", "bio-link-preview", SITE_ORIGIN));
+  const siteActions = el("div", "share-actions");
+  const copySite = el("button", "solid", copy.copyBioLink);
+  copySite.type = "button";
+  copySite.addEventListener("click", () => void copyText(SITE_ORIGIN));
+  const shareSiteBtn = el("button", "outline", copy.shareAction);
+  shareSiteBtn.type = "button";
+  shareSiteBtn.addEventListener("click", () => void shareUrl(SITE_ORIGIN));
+  siteActions.append(copySite, shareSiteBtn);
+  site.append(siteActions);
+
+  card.append(head, bio, site);
   return node;
 }
 
@@ -1695,6 +1808,12 @@ async function route(): Promise<void> {
     state.searchMode = state.handleQuery ? "handle" : "name";
   } else if (path === "/write") {
     state.view = "write";
+    const prefill = parseWriteQuery(url.searchParams);
+    if (prefill) {
+      state.composeMode = prefill.mode;
+      if (prefill.mode === "handle") state.composeHandle = prefill.recipient;
+      else state.composeRecipient = prefill.recipient;
+    }
     if (!state.sending) state.sentShare = state.sentShare;
   } else if (path === "/mine" || path === "/my" || path === "/drafts" || path === "/archive") {
     state.view = "mine";
@@ -1754,6 +1873,11 @@ async function boot(): Promise<void> {
   window.addEventListener("popstate", () => void route());
   window.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
+    if (state.shareOpen) {
+      state.shareOpen = false;
+      render();
+      return;
+    }
     if (state.storeOpen) {
       state.storeOpen = false;
       state.redeemWishId = "";
