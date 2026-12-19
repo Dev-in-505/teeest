@@ -242,9 +242,14 @@ export function sanitizePhone(raw: unknown): string | null {
   return null;
 }
 
-export function normalizeGuess(value: string): string {
+const TASHKEEL = /[\u064B-\u065F\u0670\u06D6-\u06ED]/g;
+
+export type RecipientSearchMode = "name" | "username";
+
+export function normalizeRecipientName(value: string): string {
   return value
     .replace(CONTROL_CHARS, "")
+    .replace(TASHKEEL, "")
     .replace(/[أإآٱ]/g, "ا")
     .replace(/ى/g, "ي")
     .replace(/ة/g, "ه")
@@ -252,6 +257,20 @@ export function normalizeGuess(value: string): string {
     .replace(/\s+/g, " ")
     .trim()
     .toLowerCase();
+}
+
+export function normalizeRecipientUsername(value: string): string {
+  return value.replace(CONTROL_CHARS, "").replace(/^@+/, "").replace(/\s+/g, "").trim().toLowerCase();
+}
+
+export function sanitizeRecipientMode(raw: unknown): RecipientSearchMode | null {
+  if (raw === "name") return "name";
+  if (raw === "username" || raw === "handle") return "username";
+  return null;
+}
+
+export function normalizeGuess(value: string): string {
+  return normalizeRecipientName(value);
 }
 
 export function parseLimit(raw: unknown): number {

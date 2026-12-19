@@ -139,6 +139,34 @@ describe("wishes wall", () => {
     expect(found.wishes.some((wish) => wish.recipientName === marker)).toBe(true);
   });
 
+  it("finds letters by Arabic-normalized recipient and username modes", async () => {
+    const created = await post("/api/wishes", {
+      text: "رسالة لاسم عربي يحتاج تطبيعاً للبحث",
+      recipientName: "أحمَد",
+      recipientHandle: "Nora_22",
+      category: "message",
+    });
+    expect(created.status).toBe(200);
+    const byName = (await (await get(`/api/wishes?recipient=${encodeURIComponent("احمد")}&mode=name`)).json()) as {
+      filteredTotal: number;
+      wishes: Array<{ recipientName: string }>;
+    };
+    expect(byName.filteredTotal).toBeGreaterThanOrEqual(1);
+    expect(byName.wishes.some((wish) => wish.recipientName === "أحمَد")).toBe(true);
+
+    const byUser = (await (await get(`/api/wishes?recipient=${encodeURIComponent("@nora_22")}&mode=username`)).json()) as {
+      filteredTotal: number;
+      wishes: Array<{ recipientHandle: string }>;
+    };
+    expect(byUser.filteredTotal).toBeGreaterThanOrEqual(1);
+    expect(byUser.wishes.some((wish) => wish.recipientHandle === "Nora_22")).toBe(true);
+
+    const legacy = (await (await get(`/api/wishes?name=${encodeURIComponent("احمد")}`)).json()) as {
+      wishes: Array<{ recipientName: string }>;
+    };
+    expect(legacy.wishes.some((wish) => wish.recipientName === "أحمَد")).toBe(true);
+  });
+
   it("creates a private reply code and accepts a coded reply", async () => {
     const created = (await (
       await post("/api/wishes", { text: "رسالة برمز للرد الخاص", withReplyCode: true, recipientName: "فهد" })
