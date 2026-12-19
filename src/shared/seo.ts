@@ -67,14 +67,41 @@ const PAGE_COPY: Record<string, { title: string; description: string }> = {
   },
 };
 
+const SPA_EXACT_PATHS = new Set([
+  "/",
+  "/write",
+  "/my",
+  "/mine",
+  "/drafts",
+  "/archive",
+  "/trend",
+  "/store",
+  "/admin",
+  "/about",
+  "/privacy",
+  "/terms",
+  "/contact",
+  "/name",
+  "/index.html",
+]);
+
 export function normalizePath(pathname: string): string {
   if (!pathname || pathname === "/index.html") return "/";
   const trimmed = pathname.replace(/\/+$/, "");
   if (!trimmed) return "/";
   if (trimmed.startsWith("/name/")) return "/name";
   if (trimmed.startsWith("/admin")) return "/admin";
-  if (trimmed === "/mine") return "/my";
+  if (trimmed === "/mine" || trimmed === "/drafts" || trimmed === "/archive") return "/my";
   return trimmed;
+}
+
+export function isKnownSpaPath(pathname: string): boolean {
+  if (!pathname) return false;
+  if (pathname === "/index.html") return true;
+  const trimmed = pathname.replace(/\/+$/, "") || "/";
+  if (SPA_EXACT_PATHS.has(trimmed) || SPA_EXACT_PATHS.has(pathname)) return true;
+  if (trimmed.startsWith("/name/") && trimmed.length > "/name/".length) return true;
+  return trimmed === "/admin" || trimmed.startsWith("/admin/");
 }
 
 export function canonicalUrl(pathname: string): string {
@@ -94,7 +121,7 @@ export function seoForPath(pathname: string): SeoPage {
     title: "مَكتوب | الصفحة غير موجودة",
     description: "الصفحة المطلوبة غير موجودة على جدار مَكتوب.",
   };
-  const noindex = path === "/admin";
+  const noindex = path === "/admin" || !known;
   return {
     path,
     title: copy.title,
@@ -146,6 +173,10 @@ export function sitemapXml(lastmod = new Date().toISOString().slice(0, 10)): str
     { loc: `${SITE_ORIGIN}/write`, changefreq: "daily", priority: "0.9" },
     { loc: `${SITE_ORIGIN}/trend`, changefreq: "hourly", priority: "0.9" },
     { loc: `${SITE_ORIGIN}/store`, changefreq: "weekly", priority: "0.9" },
+    { loc: `${SITE_ORIGIN}/about`, changefreq: "monthly", priority: "0.6" },
+    { loc: `${SITE_ORIGIN}/privacy`, changefreq: "monthly", priority: "0.5" },
+    { loc: `${SITE_ORIGIN}/terms`, changefreq: "monthly", priority: "0.5" },
+    { loc: `${SITE_ORIGIN}/contact`, changefreq: "monthly", priority: "0.5" },
   ];
   const body = urls
     .map(
@@ -204,7 +235,7 @@ export function jsonLdGraph(): Record<string, unknown> {
               name: "تثبيت الرسالة ٧ أيام",
               price: "9",
               priceCurrency: "SAR",
-              url: "https://maktoub.rmz.gg",
+              url: "https://maktoub.rmz.gg/product/tthbyt-alrsal-fy-alsdar-24-saaa-1",
               availability: "https://schema.org/InStock",
             },
             {
@@ -212,7 +243,7 @@ export function jsonLdGraph(): Record<string, unknown> {
               name: "البطاقة الملكية المذهّبة",
               price: "12",
               priceCurrency: "SAR",
-              url: "https://maktoub.rmz.gg",
+              url: "https://maktoub.rmz.gg/product/albtak-almlky-almthhb-6",
               availability: "https://schema.org/InStock",
             },
             {
@@ -220,7 +251,7 @@ export function jsonLdGraph(): Record<string, unknown> {
               name: "ختم التوقيع الموثّق",
               price: "15",
               priceCurrency: "SAR",
-              url: "https://maktoub.rmz.gg",
+              url: "https://maktoub.rmz.gg/product/khtm-altokyaa-almothk-1",
               availability: "https://schema.org/InStock",
             },
             {
@@ -228,7 +259,7 @@ export function jsonLdGraph(): Record<string, unknown> {
               name: "باقة VIP الشاملة",
               price: "29",
               priceCurrency: "SAR",
-              url: "https://maktoub.rmz.gg",
+              url: "https://maktoub.rmz.gg/product/bak-mktob-vip-alshaml-6",
               availability: "https://schema.org/InStock",
             },
           ],

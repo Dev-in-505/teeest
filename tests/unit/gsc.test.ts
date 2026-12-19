@@ -22,4 +22,10 @@ describe("Google Search Console verification asset", () => {
     expect(wrangler).toContain('"tag": "v3"');
     expect(wrangler).not.toContain('"tag": "v4"');
   });
+
+  it("disables production source maps", () => {
+    const vite = readFileSync(join(root, "vite.config.ts"), "utf8");
+    expect(vite).toContain("sourcemap: false");
+    expect(vite).not.toContain("sourcemap: true");
+  });
 });

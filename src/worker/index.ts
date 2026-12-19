@@ -6,6 +6,7 @@ import type { Env } from "./env";
 import { AccountHub, GameRoom, Matchmaker } from "./legacy";
 import { applyCors, applySecurityHeaders, clientIp, csrfRejected, isolateRateLimit } from "./security";
 import {
+  applyAssetCacheHeaders,
   googleVerificationResponse,
   htmlDocumentResponse,
   isGoogleVerificationPath,
@@ -596,5 +597,5 @@ async function handle(request: Request, env: Env): Promise<Response> {
     headers.set("x-robots-tag", "noindex, nofollow");
     return new Response(asset.body, { status: asset.status, statusText: asset.statusText, headers });
   }
-  return asset;
+  return applyAssetCacheHeaders(asset, url.pathname);
 }
