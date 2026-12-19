@@ -13,6 +13,7 @@ import {
 import { isPreset, isReaction, parseJson, type PublicPlayer, type RoomSnapshot } from "../shared/protocol";
 import { cryptoRng } from "../shared/rng";
 import { isGameId, normalizeOptions, type GameId, type GameOptions, type Seat, type Winner } from "../shared/types";
+import { hubStub } from "./account-hub";
 import type { Env } from "./env";
 
 const DISCONNECT_GRACE_MS = 30_000;
@@ -26,11 +27,15 @@ interface PlayerRecord {
   avatar: AvatarId;
   connected: boolean;
   reserved: boolean;
+  userId?: string;
 }
 
 interface SocketAttachment {
   token: string;
   seat: Seat;
+  userId: string;
+  msgCount: number;
+  windowStart: number;
 }
 
 interface RoomRecord {
@@ -49,6 +54,7 @@ interface RoomRecord {
   joinDeadline: number | null;
   lastReactionAt: [number, number];
   scored: boolean;
+  origin: "friend" | "random";
 }
 
 export interface RoomInit {
@@ -114,9 +120,15 @@ export class GameRoom extends DurableObject<Env> {
       joinDeadline: payload.reserved ? now + RESERVED_JOIN_MS : null,
       lastReactionAt: [0, 0],
       scored: false,
+      origin: payload.reserved?.length ? "random" : "friend",
     };
     await this.save(room);
     await this.schedule(room);
+    try {
+      await hubStub(this.env).roomOpened(room.code);
+    } catch {
+      // presence is best-effort
+    }
     return { ok: true, code: room.code };
   }
 
@@ -161,13 +173,44 @@ export class GameRoom extends DurableObject<Env> {
     const client = pair[0];
     const server = pair[1];
     this.ctx.acceptWebSocket(server);
-    server.serializeAttachment({ token: "", seat: 0 } satisfies SocketAttachment);
+    let userId = "";
+    try {
+      const session = await hubStub(this.env).resolveSession(request.headers.get("Cookie"));
+      if (session) userId = session.id;
+    } catch {
+      userId = "";
+    }
+    server.serializeAttachment({ token: "", seat: 0, userId, msgCount: 0, windowStart: Date.now() } satisfies SocketAttachment);
     void url;
     return new Response(null, { status: 101, webSocket: client });
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    const data = parseJson(typeof message === "string" ? message : new TextDecoder().decode(message));
+    const raw = typeof message === "string" ? message : new TextDecoder().decode(message);
+    if (raw.length > 4000) {
+      closeSocket(ws, 4009, "too_large");
+      return;
+    }
+    const attachmentNow = (ws.deserializeAttachment() as SocketAttachment | null) ?? {
+      token: "",
+      seat: 0 as Seat,
+      userId: "",
+      msgCount: 0,
+      windowStart: Date.now(),
+    };
+    const now = Date.now();
+    if (now - attachmentNow.windowStart > 10_000) {
+      attachmentNow.msgCount = 0;
+      attachmentNow.windowStart = now;
+    }
+    attachmentNow.msgCount += 1;
+    ws.serializeAttachment(attachmentNow);
+    if (attachmentNow.msgCount > 40) {
+      closeSocket(ws, 4008, "rate");
+      return;
+    }
+
+    const data = parseJson(raw);
     if (!data || typeof data !== "object") {
       this.send(ws, { type: "error", code: "bad_message", message: "رسالة غير صالحة" });
       return;
@@ -256,6 +299,7 @@ export class GameRoom extends DurableObject<Env> {
         avatar: sanitizeAvatar(msg.avatar, seat === 0 ? "falcon" : "lion"),
         connected: true,
         reserved: false,
+        userId: (ws.deserializeAttachment() as SocketAttachment | null)?.userId || undefined,
       };
     }
 
@@ -264,6 +308,8 @@ export class GameRoom extends DurableObject<Env> {
     player.reserved = false;
     if (typeof msg.name === "string") player.name = sanitizeName(msg.name, player.name);
     if (msg.avatar !== undefined) player.avatar = sanitizeAvatar(msg.avatar, player.avatar);
+    const helloUser = (ws.deserializeAttachment() as SocketAttachment | null)?.userId;
+    if (helloUser) player.userId = helloUser;
     room.disconnectAt[seat] = null;
 
     for (const other of this.ctx.getWebSockets()) {
@@ -272,7 +318,14 @@ export class GameRoom extends DurableObject<Env> {
       if (att?.token === token) closeSocket(other, 4000, "replaced");
     }
 
-    ws.serializeAttachment({ token, seat } satisfies SocketAttachment);
+    const prev = (ws.deserializeAttachment() as SocketAttachment | null) ?? {
+      token: "",
+      seat,
+      userId: "",
+      msgCount: 0,
+      windowStart: Date.now(),
+    };
+    ws.serializeAttachment({ ...prev, token, seat } satisfies SocketAttachment);
     this.maybeStart(room);
     room.updatedAt = Date.now();
     await this.save(room);
@@ -292,9 +345,10 @@ export class GameRoom extends DurableObject<Env> {
       return;
     }
     room.game = result.state;
-    this.settleIfNeeded(room);
+    const justFinished = this.settleIfNeeded(room);
     room.updatedAt = Date.now();
     await this.save(room);
+    if (justFinished) await this.persistProgress(room);
     this.broadcast(room);
     await this.schedule(room);
   }
@@ -362,10 +416,10 @@ export class GameRoom extends DurableObject<Env> {
     room.scored = false;
   }
 
-  private settleIfNeeded(room: RoomRecord): void {
-    if (!room.game || room.status !== "playing") return;
+  private settleIfNeeded(room: RoomRecord): boolean {
+    if (!room.game || room.status !== "playing") return false;
     const winner = gameWinner(room.gameId, room.game);
-    if (winner === null) return;
+    if (winner === null) return false;
     room.status = "finished";
     room.winner = winner;
     room.rematch = [false, false];
@@ -373,6 +427,23 @@ export class GameRoom extends DurableObject<Env> {
       if (winner === 0) room.series[0] += 1;
       if (winner === 1) room.series[1] += 1;
       room.scored = true;
+      return true;
+    }
+    return false;
+  }
+
+  private async persistProgress(room: RoomRecord): Promise<void> {
+    const winner = room.winner;
+    if (winner === null) return;
+    for (const seat of [0, 1] as const) {
+      const player = room.players[seat];
+      if (!player?.userId) continue;
+      const result = winner === "draw" ? "draw" : winner === seat ? "win" : "loss";
+      try {
+        await hubStub(this.env).recordMatch(player.userId, { gameId: room.gameId, result, mode: room.origin });
+      } catch {
+        // keep the match playable even if account persistence fails
+      }
     }
   }
 
@@ -384,7 +455,7 @@ export class GameRoom extends DurableObject<Env> {
       const alarmAt = gameAlarmAt(room.gameId, room.game);
       if (alarmAt !== null && now >= alarmAt) {
         room.game = gameOnAlarm(room.gameId, room.game, now, this.rng);
-        this.settleIfNeeded(room);
+        if (this.settleIfNeeded(room)) await this.persistProgress(room);
         changed = true;
       }
     }
@@ -394,6 +465,11 @@ export class GameRoom extends DurableObject<Env> {
       if (missing) {
         room.status = "abandoned";
         changed = true;
+        try {
+          await hubStub(this.env).roomClosed(room.code);
+        } catch {
+          // ignore
+        }
       }
     }
 
@@ -406,9 +482,15 @@ export class GameRoom extends DurableObject<Env> {
           if (!room.scored) {
             room.series[room.winner] += 1;
             room.scored = true;
+            await this.persistProgress(room);
           }
         } else if (room.status === "waiting" && room.players[0] && room.players[1]) {
           room.status = "abandoned";
+          try {
+            await hubStub(this.env).roomClosed(room.code);
+          } catch {
+            // ignore
+          }
         }
         room.disconnectAt[seat] = null;
         changed = true;
@@ -418,6 +500,11 @@ export class GameRoom extends DurableObject<Env> {
     if (now - room.updatedAt > IDLE_TTL_MS) {
       room.status = "abandoned";
       changed = true;
+      try {
+        await hubStub(this.env).roomClosed(room.code);
+      } catch {
+        // ignore
+      }
     }
 
     if (changed) {
@@ -498,7 +585,9 @@ export class GameRoom extends DurableObject<Env> {
   }
 
   private async load(): Promise<RoomRecord | null> {
-    return (await this.ctx.storage.get<RoomRecord>("room")) ?? null;
+    const room = (await this.ctx.storage.get<RoomRecord>("room")) ?? null;
+    if (room && room.origin !== "random") room.origin = "friend";
+    return room;
   }
 
   private async save(room: RoomRecord): Promise<void> {

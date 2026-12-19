@@ -41,6 +41,7 @@ describe("worker http", () => {
   it("reports health", async () => {
     const response = await exports.default.fetch("https://saha.test/api/health");
     expect(response.status).toBe(200);
+    expect(response.headers.get("x-frame-options")).toBe("DENY");
     const body = (await response.json()) as { ok: boolean };
     expect(body.ok).toBe(true);
   });
