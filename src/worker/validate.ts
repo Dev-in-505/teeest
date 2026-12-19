@@ -1,5 +1,6 @@
 const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 const MAX_BODY_BYTES = 8_192;
+const MAX_WEBHOOK_BYTES = 65_536;
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -18,17 +19,38 @@ export function stripDangerousKeys(value: unknown, depth = 0): unknown {
   return out;
 }
 
-export async function readJsonBody(request: Request): Promise<Record<string, unknown>> {
+export async function readRawBody(request: Request, maxBytes = MAX_BODY_BYTES): Promise<string | null> {
   const length = Number(request.headers.get("content-length") ?? "0");
-  if (Number.isFinite(length) && length > MAX_BODY_BYTES) return {};
+  if (Number.isFinite(length) && length > maxBytes) return null;
   const raw = await request.text();
-  if (raw.length > MAX_BODY_BYTES) return {};
+  if (raw.length > maxBytes) return null;
+  return raw;
+}
+
+export function parseJsonObject(raw: string): Record<string, unknown> {
   try {
     const parsed = JSON.parse(raw) as unknown;
     const cleaned = stripDangerousKeys(parsed);
     return isPlainObject(cleaned) ? cleaned : {};
   } catch {
     return {};
+  }
+}
+
+export async function readJsonBody(request: Request): Promise<Record<string, unknown>> {
+  const raw = await readRawBody(request, MAX_BODY_BYTES);
+  if (raw == null) return {};
+  return parseJsonObject(raw);
+}
+
+export async function readWebhookBody(request: Request): Promise<{ raw: string; body: Record<string, unknown> } | null> {
+  const raw = await readRawBody(request, MAX_WEBHOOK_BYTES);
+  if (raw == null) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return { raw, body: isPlainObject(parsed) ? parsed : {} };
+  } catch {
+    return { raw, body: {} };
   }
 }
 

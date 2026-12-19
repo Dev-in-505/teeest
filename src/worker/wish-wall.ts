@@ -28,6 +28,7 @@ import {
   sanitizeTheme,
   sanitizeWishText,
   startOfUtcDay,
+  isVipTheme,
   type HintUnlock,
   type PrivateReply,
   type PublicReply,
@@ -40,7 +41,24 @@ import {
   type WishSort,
   type WishTheme,
 } from "../shared/wishes";
-import { randomHex, randomId, sha256Hex, timingSafeEqual } from "./crypto";
+import {
+  ADMIN_BATCH_MAX,
+  DUPLICATE_WINDOW_MS,
+  PIN_DURATION_MS,
+  SEAL_STYLE_SIGNATURE,
+  STORE_CODE_ALPHABET,
+  VIP_PASS_TTL_MS,
+  VIP_PIN_ALLOWANCE,
+  formatStoreCode,
+  isStorePerk,
+  needsWishId,
+  normalizeRedeemCode,
+  normalizeWishFingerprint,
+  perkFromCode,
+  perkFromProductName,
+  type StorePerk,
+} from "../shared/store";
+import { hmacSha256Hex, randomAlphabet, randomHex, randomId, sha256Hex, timingSafeEqual } from "./crypto";
 import type { Env } from "./env";
 
 interface WishRow extends Record<string, SqlStorageValue> {
@@ -70,6 +88,11 @@ interface WishRow extends Record<string, SqlStorageValue> {
   quiz_answer_hash: string | null;
   hidden: number;
   device_hash: string | null;
+  is_pinned: number;
+  pinned_until: number | null;
+  is_royal: number;
+  seal_style: string | null;
+  vip_badge: number;
 }
 
 interface ReplyRow extends Record<string, SqlStorageValue> {
@@ -122,6 +145,33 @@ interface VipRow extends Record<string, SqlStorageValue> {
   handle: string;
   platform: string;
   message: string;
+  created_at: number;
+  expires_at: number;
+}
+
+interface CodeRow extends Record<string, SqlStorageValue> {
+  code: string;
+  perk: string;
+  max_uses: number;
+  used_count: number;
+  expires_at: number | null;
+  created_at: number;
+  revoked: number;
+  source: string;
+  last_redeemed_at: number | null;
+}
+
+interface KvRow extends Record<string, SqlStorageValue> {
+  value: string;
+}
+
+interface WebhookRow extends Record<string, SqlStorageValue> {
+  response_json: string;
+}
+
+interface VipPassRow extends Record<string, SqlStorageValue> {
+  token_hash: string;
+  pins_remaining: number;
   created_at: number;
   expires_at: number;
 }
@@ -179,6 +229,11 @@ function asWish(row: WishRow): PublicWish {
     hintAvailableAt: row.hint_available_at ? Number(row.hint_available_at) : null,
     quizQuestion: row.quiz_question || null,
     hidden,
+    isPinned: Boolean(row.is_pinned) && (!row.pinned_until || Number(row.pinned_until) > Date.now()),
+    pinnedUntil: row.pinned_until ? Number(row.pinned_until) : null,
+    isRoyal: Boolean(row.is_royal),
+    sealStyle: row.seal_style || null,
+    vipBadge: Boolean(row.vip_badge),
   };
 }
 
@@ -221,6 +276,11 @@ const WISH_SELECT = `
     w.quiz_answer_hash,
     w.hidden,
     w.device_hash,
+    IFNULL(w.is_pinned, 0) AS is_pinned,
+    w.pinned_until,
+    IFNULL(w.is_royal, 0) AS is_royal,
+    w.seal_style,
+    IFNULL(w.vip_badge, 0) AS vip_badge,
     (SELECT COUNT(*) FROM wish_replies r WHERE r.wish_id = w.id AND IFNULL(r.hidden, 0) = 0) AS reply_count
   FROM wishes w
 `;
@@ -265,6 +325,11 @@ export class WishWall extends DurableObject<Env> {
     this.ensureColumn("wishes", "quiz_answer_hash", `ALTER TABLE wishes ADD COLUMN quiz_answer_hash TEXT`);
     this.ensureColumn("wishes", "hidden", `ALTER TABLE wishes ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0`);
     this.ensureColumn("wishes", "device_hash", `ALTER TABLE wishes ADD COLUMN device_hash TEXT`);
+    this.ensureColumn("wishes", "is_pinned", `ALTER TABLE wishes ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0`);
+    this.ensureColumn("wishes", "pinned_until", `ALTER TABLE wishes ADD COLUMN pinned_until INTEGER`);
+    this.ensureColumn("wishes", "is_royal", `ALTER TABLE wishes ADD COLUMN is_royal INTEGER NOT NULL DEFAULT 0`);
+    this.ensureColumn("wishes", "seal_style", `ALTER TABLE wishes ADD COLUMN seal_style TEXT`);
+    this.ensureColumn("wishes", "vip_badge", `ALTER TABLE wishes ADD COLUMN vip_badge INTEGER NOT NULL DEFAULT 0`);
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS wish_replies (
         id TEXT PRIMARY KEY,
@@ -347,7 +412,60 @@ export class WishWall extends DurableObject<Env> {
         captured_at INTEGER NOT NULL
       )
     `);
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS redeem_codes (
+        code TEXT PRIMARY KEY,
+        perk TEXT NOT NULL,
+        max_uses INTEGER NOT NULL DEFAULT 1,
+        used_count INTEGER NOT NULL DEFAULT 0,
+        expires_at INTEGER,
+        created_at INTEGER NOT NULL,
+        revoked INTEGER NOT NULL DEFAULT 0,
+        source TEXT NOT NULL DEFAULT 'admin',
+        last_redeemed_at INTEGER
+      )
+    `);
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS webhook_events (
+        request_id TEXT PRIMARY KEY,
+        order_id TEXT,
+        created_at INTEGER NOT NULL,
+        response_json TEXT NOT NULL
+      )
+    `);
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS webhook_orders (
+        order_id TEXT PRIMARY KEY,
+        request_id TEXT,
+        created_at INTEGER NOT NULL,
+        response_json TEXT NOT NULL
+      )
+    `);
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS vip_passes (
+        token_hash TEXT PRIMARY KEY,
+        pins_remaining INTEGER NOT NULL DEFAULT 3,
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      )
+    `);
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS recent_posts (
+        fingerprint TEXT NOT NULL,
+        actor_key TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (fingerprint, actor_key)
+      )
+    `);
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS app_kv (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )
+    `);
     this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_wishes_created ON wishes(created_at DESC)`);
+    this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_wishes_pinned ON wishes(is_pinned, pinned_until)`);
+    this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_redeem_perk ON redeem_codes(perk, revoked, used_count)`);
     this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_wishes_likes ON wishes(likes DESC, created_at DESC)`);
     this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_wishes_category ON wishes(category)`);
     this.ctx.storage.sql.exec(`CREATE INDEX IF NOT EXISTS idx_wishes_recipient ON wishes(recipient_name)`);
@@ -426,12 +544,15 @@ export class WishWall extends DurableObject<Env> {
     const limit = parseLimit(input.limit);
     const offset = parseOffset(input.offset);
     const { where, params } = this.filters(q, category, input);
-    const order = sort === "popular" ? `w.likes DESC, w.created_at DESC` : `w.created_at DESC`;
+    const now = Date.now();
+    const pinOrder = `CASE WHEN IFNULL(w.is_pinned, 0) = 1 AND (w.pinned_until IS NULL OR w.pinned_until > ?) THEN 0 ELSE 1 END`;
+    const order = sort === "popular" ? `${pinOrder}, w.likes DESC, w.created_at DESC` : `${pinOrder}, w.created_at DESC`;
     const filteredTotal = this.ctx.storage.sql.exec<CountRow>(`SELECT COUNT(*) AS n FROM wishes w ${where}`, ...params).one().n;
     const rows = this.ctx.storage.sql
-      .exec<WishRow>(`${WISH_SELECT} ${where} ORDER BY ${order} LIMIT ? OFFSET ?`, ...params, limit, offset)
+      .exec<WishRow>(`${WISH_SELECT} ${where} ORDER BY ${order} LIMIT ? OFFSET ?`, ...params, now, limit, offset)
       .toArray();
-    return { ...this.stats(), filteredTotal, wishes: rows.map(asWish) };
+    const suggestions = filteredTotal === 0 && q ? this.searchSuggestions(q) : [];
+    return { ...this.stats(), filteredTotal, wishes: rows.map(asWish), suggestions };
   }
 
   getWish(id: string): PublicWish | null {
@@ -467,9 +588,16 @@ export class WishWall extends DurableObject<Env> {
     quizQuestion?: unknown;
     quizAnswer?: unknown;
     deviceId?: unknown;
+    vipToken?: unknown;
+    actorKey?: unknown;
   }): Promise<{ ok: true; wish: PublicWish; deleteToken: string; total: number } | { ok: false; error: string }> {
     const text = sanitizeWishText(input.text);
     if (!text) return { ok: false, error: "bad_text" };
+    const fingerprint = await sha256Hex(normalizeWishFingerprint(text));
+    const actorKey =
+      (typeof input.deviceId === "string" && input.deviceId ? `dev:${await sha256Hex(input.deviceId)}` : "") ||
+      (typeof input.actorKey === "string" && input.actorKey ? input.actorKey : "anon");
+    if (this.isDuplicatePost(fingerprint, actorKey)) return { ok: false, error: "duplicate" };
     if (input.category != null && input.category !== "" && !isWishCategory(input.category)) {
       return { ok: false, error: "bad_category" };
     }
@@ -477,6 +605,8 @@ export class WishWall extends DurableObject<Env> {
       return { ok: false, error: "bad_theme" };
     }
     const category = isWishCategory(input.category) ? input.category : "wish";
+    const vipPass = await this.readVipPass(input.vipToken);
+    if (isVipTheme(input.theme) && !vipPass) return { ok: false, error: "vip_required" };
     const theme = sanitizeTheme(input.theme);
     const isAnonymous = input.isAnonymous !== false && input.isAnonymous !== 0 && input.isAnonymous !== "false";
     const authorName = isAnonymous ? null : sanitizeAuthorName(input.authorName);
@@ -521,8 +651,8 @@ export class WishWall extends DurableObject<Env> {
         id, text, author_name, is_anonymous, category, theme, likes, created_at, delete_token_hash,
         recipient_name, recipient_handle, recipient_platform, reply_code, hint_unlock, hint_available_at,
         hint_handle_hash, hint_name_hash, hint_phone_hash, hint_handle, hint_name, hint_phone,
-        quiz_question, quiz_answer_hash, hidden, device_hash
-      ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+        quiz_question, quiz_answer_hash, hidden, device_hash, vip_badge
+      ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
       id,
       text,
       authorName,
@@ -546,7 +676,9 @@ export class WishWall extends DurableObject<Env> {
       quizQuestion,
       quizAnswer ? await sha256Hex(normalizeGuess(quizAnswer)) : null,
       deviceHash,
+      vipPass ? 1 : 0,
     );
+    this.rememberPost(fingerprint, actorKey);
     const wish = this.getWish(id);
     if (!wish) return { ok: false, error: "create_failed" };
     return { ok: true, wish, deleteToken, total: this.stats().total };
@@ -945,6 +1077,412 @@ export class WishWall extends DurableObject<Env> {
     }
     return { where: `WHERE ${clauses.join(" AND ")}`, params };
   }
+
+  private searchSuggestions(query: string): string[] {
+    const names = this.trend().names.map((entry) => entry.name);
+    const needle = query.trim().toLowerCase();
+    const close = names.filter((name) => name.toLowerCase().includes(needle) || needle.includes(name.toLowerCase()));
+    return (close.length ? close : names).slice(0, 6);
+  }
+
+  private isDuplicatePost(fingerprint: string, actorKey: string, now = Date.now()): boolean {
+    const row = this.ctx.storage.sql
+      .exec<CountRow>(
+        `SELECT COUNT(*) AS n FROM recent_posts WHERE fingerprint = ? AND actor_key = ? AND created_at >= ?`,
+        fingerprint,
+        actorKey,
+        now - DUPLICATE_WINDOW_MS,
+      )
+      .one().n;
+    return row > 0;
+  }
+
+  private rememberPost(fingerprint: string, actorKey: string, now = Date.now()): void {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO recent_posts (fingerprint, actor_key, created_at) VALUES (?, ?, ?)
+       ON CONFLICT(fingerprint, actor_key) DO UPDATE SET created_at = excluded.created_at`,
+      fingerprint,
+      actorKey,
+      now,
+    );
+  }
+
+  highlights(): { pinned: PublicWish[]; loved: PublicWish[]; trending: TrendName[] } {
+    const now = Date.now();
+    const pinned = this.ctx.storage.sql
+      .exec<WishRow>(
+        `${WISH_SELECT} WHERE IFNULL(w.hidden, 0) = 0 AND IFNULL(w.is_pinned, 0) = 1 AND (w.pinned_until IS NULL OR w.pinned_until > ?)
+         ORDER BY w.pinned_until DESC, w.created_at DESC LIMIT 6`,
+        now,
+      )
+      .toArray()
+      .map(asWish);
+    const loved = this.ctx.storage.sql
+      .exec<WishRow>(
+        `${WISH_SELECT} WHERE IFNULL(w.hidden, 0) = 0 ORDER BY w.likes DESC, w.created_at DESC LIMIT 6`,
+      )
+      .toArray()
+      .map(asWish);
+    return { pinned, loved, trending: this.trend().names.slice(0, 8) };
+  }
+
+  generateCodes(input: {
+    perk?: unknown;
+    count?: unknown;
+    expiresAt?: unknown;
+    expiresInDays?: unknown;
+    maxUses?: unknown;
+    source?: string;
+  }): { ok: true; perk: StorePerk; codes: string[]; expiresAt: number | null } | { ok: false; error: string } {
+    if (!isStorePerk(input.perk)) return { ok: false, error: "bad_perk" };
+    const countRaw = typeof input.count === "number" ? input.count : typeof input.count === "string" ? Number(input.count) : 1;
+    const count = Math.floor(countRaw);
+    if (!Number.isFinite(count) || count < 1 || count > ADMIN_BATCH_MAX) return { ok: false, error: "bad_count" };
+    const maxUsesRaw = typeof input.maxUses === "number" ? input.maxUses : typeof input.maxUses === "string" ? Number(input.maxUses) : 1;
+    const maxUses = Math.min(20, Math.max(1, Math.floor(Number.isFinite(maxUsesRaw) ? maxUsesRaw : 1)));
+    let expiresAt: number | null = null;
+    if (typeof input.expiresAt === "number" && Number.isFinite(input.expiresAt)) expiresAt = Math.floor(input.expiresAt);
+    else if (typeof input.expiresInDays === "number" && input.expiresInDays > 0) {
+      expiresAt = Date.now() + Math.min(365, Math.floor(input.expiresInDays)) * 24 * 60 * 60_000;
+    }
+    const codes: string[] = [];
+    const now = Date.now();
+    for (let i = 0; i < count; i++) {
+      const code = this.uniqueStoreCode(input.perk);
+      this.ctx.storage.sql.exec(
+        `INSERT INTO redeem_codes (code, perk, max_uses, used_count, expires_at, created_at, revoked, source)
+         VALUES (?, ?, ?, 0, ?, ?, 0, ?)`,
+        code,
+        input.perk,
+        maxUses,
+        expiresAt,
+        now,
+        input.source || "admin",
+      );
+      codes.push(code);
+    }
+    return { ok: true, perk: input.perk, codes, expiresAt };
+  }
+
+  listCodes(perkRaw?: unknown): {
+    stats: { total: number; redeemed: number; active: number; revoked: number };
+    unused: Array<{ code: string; perk: StorePerk; expiresAt: number | null; maxUses: number; usedCount: number }>;
+  } {
+    const perk = isStorePerk(perkRaw) ? perkRaw : null;
+    const where = perk ? `WHERE perk = ?` : "";
+    const params = perk ? [perk] : [];
+    const total = this.ctx.storage.sql.exec<CountRow>(`SELECT COUNT(*) AS n FROM redeem_codes ${where}`, ...params).one().n;
+    const redeemed = this.ctx.storage.sql
+      .exec<CountRow>(`SELECT COUNT(*) AS n FROM redeem_codes ${where ? `${where} AND` : "WHERE"} used_count > 0`, ...params)
+      .one().n;
+    const revoked = this.ctx.storage.sql
+      .exec<CountRow>(`SELECT COUNT(*) AS n FROM redeem_codes ${where ? `${where} AND` : "WHERE"} revoked = 1`, ...params)
+      .one().n;
+    const now = Date.now();
+    const active = this.ctx.storage.sql
+      .exec<CountRow>(
+        `SELECT COUNT(*) AS n FROM redeem_codes ${where ? `${where} AND` : "WHERE"} revoked = 0 AND used_count < max_uses AND (expires_at IS NULL OR expires_at > ?)`,
+        ...params,
+        now,
+      )
+      .one().n;
+    const unused = this.ctx.storage.sql
+      .exec<CodeRow>(
+        `SELECT code, perk, max_uses, used_count, expires_at, created_at, revoked, source, last_redeemed_at
+         FROM redeem_codes
+         ${where ? `${where} AND` : "WHERE"} revoked = 0 AND used_count < max_uses AND (expires_at IS NULL OR expires_at > ?)
+         ORDER BY created_at DESC LIMIT 500`,
+        ...params,
+        now,
+      )
+      .toArray()
+      .filter((row) => isStorePerk(row.perk))
+      .map((row) => ({
+        code: row.code,
+        perk: row.perk as StorePerk,
+        expiresAt: row.expires_at ? Number(row.expires_at) : null,
+        maxUses: Number(row.max_uses) || 1,
+        usedCount: Number(row.used_count) || 0,
+      }));
+    return { stats: { total, redeemed, active, revoked }, unused };
+  }
+
+  revokeCodes(codesRaw: unknown): { ok: true; revoked: number } | { ok: false; error: string } {
+    const list = Array.isArray(codesRaw) ? codesRaw : [];
+    let revoked = 0;
+    for (const item of list.slice(0, 200)) {
+      const code = normalizeRedeemCode(item);
+      if (!code) continue;
+      this.ctx.storage.sql.exec(`UPDATE redeem_codes SET revoked = 1 WHERE code = ? AND used_count = 0 AND revoked = 0`, code);
+      revoked += 1;
+    }
+    return { ok: true, revoked };
+  }
+
+  async redeemStoreCode(input: {
+    code?: unknown;
+    wishId?: unknown;
+    vipToken?: unknown;
+  }): Promise<
+    | { ok: true; perk: StorePerk; wish?: PublicWish; vipToken?: string; pinsRemaining?: number; message: string }
+    | { ok: false; error: string }
+  > {
+    const code = normalizeRedeemCode(input.code);
+    if (!code) return { ok: false, error: "bad_code" };
+    const wishId = typeof input.wishId === "string" ? input.wishId : "";
+    const preparedVip = perkFromCode(code) === "vip" ? await this.issueVipPass() : null;
+    const result = this.ctx.storage.transactionSync(() => this.consumeCode(code, wishId, preparedVip));
+    return result;
+  }
+
+  async handleStoreWebhook(input: {
+    requestId?: string | null;
+    body: Record<string, unknown>;
+  }): Promise<
+    | { ok: true; code: string; perk: StorePerk; expiresAt: number | null; codes: Array<{ code: string; perk: StorePerk; expiresAt: number | null }>; duplicate?: boolean; ignored?: boolean }
+    | { ok: false; error: string }
+  > {
+    const requestId = input.requestId?.trim() || "";
+    if (requestId) {
+      const seen = this.ctx.storage.sql.exec<WebhookRow>(`SELECT response_json FROM webhook_events WHERE request_id = ?`, requestId).toArray()[0];
+      if (seen) return { ...(JSON.parse(seen.response_json) as object), duplicate: true } as never;
+    }
+
+    const event = typeof input.body.event === "string" ? input.body.event : "";
+    const data = isPlainRecord(input.body.data) ? input.body.data : input.body;
+    const orderId = data.id != null ? String(data.id) : typeof input.body.orderId === "string" ? input.body.orderId : "";
+    if (orderId) {
+      const prior = this.ctx.storage.sql.exec<WebhookRow>(`SELECT response_json FROM webhook_orders WHERE order_id = ?`, orderId).toArray()[0];
+      if (prior) {
+        const stored = JSON.parse(prior.response_json) as Record<string, unknown>;
+        if (requestId) this.rememberWebhook(requestId, orderId, stored);
+        return { ...stored, duplicate: true } as never;
+      }
+    }
+
+    if (event && event !== "order.created" && event !== "order.status.changed" && !input.body.perk) {
+      const ignored = { ok: true as const, ignored: true as const, code: "", perk: "pin" as StorePerk, expiresAt: null, codes: [] };
+      if (requestId) this.rememberWebhook(requestId, orderId, ignored);
+      return ignored;
+    }
+
+    const statusCode = orderStatusCode(data);
+    if (statusCode === 5 || statusCode === 6) {
+      const ignored = { ok: true as const, ignored: true as const, code: "", perk: "pin" as StorePerk, expiresAt: null, codes: [] };
+      if (requestId) this.rememberWebhook(requestId, orderId, ignored);
+      return ignored;
+    }
+
+    const minted = this.fulfillWebhookOrder(input.body, data, statusCode);
+    if (!minted.ok) return minted;
+    if (requestId) this.rememberWebhook(requestId, orderId, minted);
+    if (orderId && minted.code) {
+      this.ctx.storage.sql.exec(
+        `INSERT INTO webhook_orders (order_id, request_id, created_at, response_json) VALUES (?, ?, ?, ?)
+         ON CONFLICT(order_id) DO NOTHING`,
+        orderId,
+        requestId || null,
+        Date.now(),
+        JSON.stringify(minted),
+      );
+    }
+    return minted;
+  }
+
+  async readVipPass(tokenRaw: unknown): Promise<VipPassRow | null> {
+    if (typeof tokenRaw !== "string" || !tokenRaw.includes(".")) return null;
+    const [payload, signature] = tokenRaw.split(".");
+    if (!payload || !signature) return null;
+    const secret = this.vipSecret();
+    const expected = await hmacSha256Hex(secret, payload);
+    if (!timingSafeEqual(signature, expected)) return null;
+    let parsed: { id?: string; exp?: number };
+    try {
+      parsed = JSON.parse(atob(payload)) as { id?: string; exp?: number };
+    } catch {
+      return null;
+    }
+    if (!parsed.id || (parsed.exp && parsed.exp < Date.now())) return null;
+    const hash = await sha256Hex(tokenRaw);
+    const row = this.ctx.storage.sql.exec<VipPassRow>(`SELECT token_hash, pins_remaining, created_at, expires_at FROM vip_passes WHERE token_hash = ?`, hash).toArray()[0];
+    if (!row || Number(row.expires_at) < Date.now()) return null;
+    return row;
+  }
+
+  async useVipPerk(input: { vipToken?: unknown; wishId?: unknown; action?: unknown }): Promise<
+    { ok: true; wish: PublicWish; pinsRemaining: number } | { ok: false; error: string }
+  > {
+    const pass = await this.readVipPass(input.vipToken);
+    if (!pass) return { ok: false, error: "vip_required" };
+    const wishId = typeof input.wishId === "string" ? input.wishId : "";
+    if (!this.getWish(wishId)) return { ok: false, error: "not_found" };
+    const action = input.action === "royal" || input.action === "seal" || input.action === "pin" ? input.action : "pin";
+    if (action === "pin") {
+      if (Number(pass.pins_remaining) <= 0) return { ok: false, error: "no_pins" };
+      this.applyPerkToWish("pin", wishId);
+      this.ctx.storage.sql.exec(`UPDATE vip_passes SET pins_remaining = pins_remaining - 1 WHERE token_hash = ?`, pass.token_hash);
+    } else {
+      this.applyPerkToWish(action, wishId);
+    }
+    const wish = this.getWish(wishId);
+    if (!wish) return { ok: false, error: "not_found" };
+    const pins = this.ctx.storage.sql.exec<CountRow>(`SELECT pins_remaining AS n FROM vip_passes WHERE token_hash = ?`, pass.token_hash).one().n;
+    return { ok: true, wish, pinsRemaining: pins };
+  }
+
+  private consumeCode(
+    code: string,
+    wishId: string,
+    preparedVip: { token: string; hash: string } | null,
+  ):
+    | { ok: true; perk: StorePerk; wish?: PublicWish; vipToken?: string; pinsRemaining?: number; message: string }
+    | { ok: false; error: string } {
+    const row = this.ctx.storage.sql
+      .exec<CodeRow>(
+        `SELECT code, perk, max_uses, used_count, expires_at, created_at, revoked, source, last_redeemed_at FROM redeem_codes WHERE code = ?`,
+        code,
+      )
+      .toArray()[0];
+    if (!row || !isStorePerk(row.perk)) return { ok: false, error: "invalid_code" };
+    if (row.revoked) return { ok: false, error: "revoked" };
+    if (row.expires_at && Number(row.expires_at) < Date.now()) return { ok: false, error: "expired" };
+    if (Number(row.used_count) >= Number(row.max_uses)) return { ok: false, error: "used" };
+    if (needsWishId(row.perk) && !this.getWish(wishId)) return { ok: false, error: "wish_required" };
+
+    this.ctx.storage.sql.exec(
+      `UPDATE redeem_codes SET used_count = used_count + 1, last_redeemed_at = ? WHERE code = ? AND used_count < max_uses AND revoked = 0`,
+      Date.now(),
+      code,
+    );
+    const updated = this.ctx.storage.sql.exec<CodeRow>(`SELECT used_count, max_uses FROM redeem_codes WHERE code = ?`, code).one();
+    if (Number(updated.used_count) > Number(updated.max_uses)) return { ok: false, error: "used" };
+
+    if (row.perk === "vip") {
+      if (!preparedVip) return { ok: false, error: "vip_failed" };
+      const now = Date.now();
+      this.ctx.storage.sql.exec(
+        `INSERT INTO vip_passes (token_hash, pins_remaining, created_at, expires_at) VALUES (?, ?, ?, ?)`,
+        preparedVip.hash,
+        VIP_PIN_ALLOWANCE,
+        now,
+        now + VIP_PASS_TTL_MS,
+      );
+      if (wishId && this.getWish(wishId)) this.applyPerkToWish("royal", wishId);
+      return {
+        ok: true,
+        perk: "vip",
+        vipToken: preparedVip.token,
+        pinsRemaining: VIP_PIN_ALLOWANCE,
+        wish: wishId ? this.getWish(wishId) ?? undefined : undefined,
+        message: "تم تفعيل باقة VIP على هذا الجهاز.",
+      };
+    }
+
+    this.applyPerkToWish(row.perk, wishId);
+    const wish = this.getWish(wishId) ?? undefined;
+    const message =
+      row.perk === "pin" ? "تم تثبيت الرسالة أعلى الجدار لمدة 7 أيام." : row.perk === "royal" ? "أصبحت الرسالة بطاقة ملكية فاخرة." : "تم تفعيل الختم الشمعي والإطار الخاص.";
+    return { ok: true, perk: row.perk, wish, message };
+  }
+
+  private applyPerkToWish(perk: StorePerk, wishId: string): void {
+    if (perk === "pin") {
+      this.ctx.storage.sql.exec(`UPDATE wishes SET is_pinned = 1, pinned_until = ? WHERE id = ?`, Date.now() + PIN_DURATION_MS, wishId);
+    } else if (perk === "royal") {
+      this.ctx.storage.sql.exec(`UPDATE wishes SET is_royal = 1, vip_badge = 1, theme = 'gold' WHERE id = ?`, wishId);
+    } else if (perk === "seal") {
+      this.ctx.storage.sql.exec(`UPDATE wishes SET seal_style = ? WHERE id = ?`, SEAL_STYLE_SIGNATURE, wishId);
+    }
+  }
+
+  private fulfillWebhookOrder(
+    body: Record<string, unknown>,
+    data: Record<string, unknown>,
+    statusCode: number | null,
+  ):
+    | { ok: true; code: string; perk: StorePerk; expiresAt: number | null; codes: Array<{ code: string; perk: StorePerk; expiresAt: number | null }> }
+    | { ok: false; error: string } {
+    const delivered: Array<{ code: string; perk: StorePerk; expiresAt: number | null }> = [];
+    const items = Array.isArray(data.items) ? data.items : [];
+    for (const item of items) {
+      if (!isPlainRecord(item)) continue;
+      const product = isPlainRecord(item.item) ? item.item : {};
+      const perk = perkFromProductName(product.name) ?? perkFromProductName(product.slug) ?? perkFromProductName(body.perk);
+      const codes = Array.isArray(item.codes) ? item.codes : [];
+      for (const entry of codes) {
+        const raw = isPlainRecord(entry) ? entry.code : entry;
+        const normalized = normalizeRedeemCode(raw);
+        if (!normalized) continue;
+        const known = this.ctx.storage.sql.exec<CodeRow>(`SELECT code, perk, expires_at FROM redeem_codes WHERE code = ?`, normalized).toArray()[0];
+        if (known && isStorePerk(known.perk)) {
+          delivered.push({ code: known.code, perk: known.perk, expiresAt: known.expires_at ? Number(known.expires_at) : null });
+        }
+      }
+      if (codes.length === 0 && perk && (statusCode == null || statusCode === 4 || statusCode === 3)) {
+        const quantity = Math.min(10, Math.max(1, Number(item.quantity) || 1));
+        const generated = this.generateCodes({ perk, count: quantity, source: "webhook" });
+        if (generated.ok) {
+          for (const code of generated.codes) delivered.push({ code, perk, expiresAt: generated.expiresAt });
+        }
+      }
+    }
+
+    if (!delivered.length) {
+      const perk = perkFromProductName(body.perk) ?? perkFromProductName(body.product) ?? perkFromProductName(body.sku);
+      if (!perk) return { ok: false, error: "bad_perk" };
+      const generated = this.generateCodes({ perk, count: 1, source: "webhook" });
+      if (!generated.ok) return generated;
+      delivered.push({ code: generated.codes[0]!, perk, expiresAt: generated.expiresAt });
+    }
+
+    const first = delivered[0]!;
+    return { ok: true, code: first.code, perk: first.perk, expiresAt: first.expiresAt, codes: delivered };
+  }
+
+  private rememberWebhook(requestId: string, orderId: string, response: unknown): void {
+    this.ctx.storage.sql.exec(
+      `INSERT INTO webhook_events (request_id, order_id, created_at, response_json) VALUES (?, ?, ?, ?)
+       ON CONFLICT(request_id) DO NOTHING`,
+      requestId,
+      orderId || null,
+      Date.now(),
+      JSON.stringify(response),
+    );
+  }
+
+  private uniqueStoreCode(perk: StorePerk): string {
+    for (let i = 0; i < 16; i++) {
+      const code = formatStoreCode(perk, randomAlphabet(8, STORE_CODE_ALPHABET));
+      const exists = this.ctx.storage.sql.exec<CountRow>(`SELECT COUNT(*) AS n FROM redeem_codes WHERE code = ?`, code).one().n;
+      if (!exists) return code;
+    }
+    return formatStoreCode(perk, randomAlphabet(8, STORE_CODE_ALPHABET));
+  }
+
+  private vipSecret(): string {
+    const existing = this.ctx.storage.sql.exec<KvRow>(`SELECT value FROM app_kv WHERE key = ?`, "vip_pass_secret").toArray()[0];
+    if (existing?.value) return existing.value;
+    const created = randomHex(32);
+    this.ctx.storage.sql.exec(`INSERT INTO app_kv (key, value) VALUES (?, ?)`, "vip_pass_secret", created);
+    return created;
+  }
+
+  private async issueVipPass(): Promise<{ token: string; hash: string }> {
+    const payload = btoa(JSON.stringify({ id: randomId(), iat: Date.now(), exp: Date.now() + VIP_PASS_TTL_MS }));
+    const signature = await hmacSha256Hex(this.vipSecret(), payload);
+    const token = `${payload}.${signature}`;
+    return { token, hash: await sha256Hex(token) };
+  }
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function orderStatusCode(data: Record<string, unknown>): number | null {
+  if (typeof data.current_status === "number") return data.current_status;
+  if (isPlainRecord(data.status) && typeof data.status.status === "number") return data.status.status;
+  return null;
 }
 
 export function wallStub(env: Env) {

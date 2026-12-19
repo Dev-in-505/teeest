@@ -5,6 +5,12 @@ export default defineConfig({
   plugins: [
     cloudflareTest({
       wrangler: { configPath: "./wrangler.jsonc" },
+      miniflare: {
+        bindings: {
+          ADMIN_SECRET: "test-admin-secret-maktoub",
+          STORE_WEBHOOK_SECRET: "test-webhook-secret-maktoub",
+        },
+      },
     }),
   ],
   test: {

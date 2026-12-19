@@ -11,6 +11,8 @@ A fast bilingual wishes wall on Cloudflare Workers. Visitors post anonymously or
 - رسائلي، المسودّات، الأرشيف الخاص، المحظورون، والحذف بالرمز
 - ردود علنية وخاصة برمز، تلميح هوية، وسؤال «هل الرسالة لي؟»
 - الترند، بطاقات VIP بالقسيمة، إبلاغ وحظر، وصفحات الخصوصية والدعم
+- متجر المزايا الرقمية عبر منصة رمز (`rmz.gg`): تثبيت، بطاقة ملكية، VIP، وختم شمعي
+- تفعيل رمز الشراء `MKT-…` من `/store` أو من قائمة الرسالة، مع ويب هوك رمز وتوليد الأكواد من `/admin`
 - أمنية عشوائية، رابط دائم `/?wish=<id>`، وحفظ البطاقة كصورة
 - تذييل المطوّر **ابو قحط** مع الصورة وزر المتابعة، ونافذة دعم بروابط دفع اختيارية
 
@@ -54,6 +56,22 @@ npx wrangler secret put STC_PAY_INFO
 ```
 
 الواجهة تقرأ الروابط الآمنة فقط عبر `/api/config`. إذا لم يُضبط أي رابط، تظهر رسالة تفعيل مع رابط حساب المطوّر على إكس: [https://x.com/plhkla?s=11](https://x.com/plhkla?s=11).
+
+### متجر رمز · RMZ store
+
+اربط متجر رمز بعد استلام الرابط. الروابط يجب أن تكون `https`:
+
+```bash
+npx wrangler secret put STORE_URL
+npx wrangler secret put STORE_PIN_URL
+npx wrangler secret put STORE_ROYAL_URL
+npx wrangler secret put STORE_VIP_URL
+npx wrangler secret put STORE_SEAL_URL
+npx wrangler secret put STORE_WEBHOOK_SECRET
+npx wrangler secret put ADMIN_SECRET
+```
+
+`STORE_URL` يكون عادة `https://<store>.rmz.gg`. على الباقة العادية: ولّد الأكواد من `/admin` ثم **نسخ/تحميل أكواد جاهزة لمنصة رمز (TXT)** والصقها في «البطاقات والأكواد». على رمز بلس يمكن توجيه الويب هوك إلى `https://<worker>/api/webhooks/rmz` مع تفعيل التوقيع.
 
 ## البنية · Architecture
 

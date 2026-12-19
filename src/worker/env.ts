@@ -13,4 +13,11 @@ export interface Env {
   BUYMEACOFFEE_URL?: string;
   STC_PAY_INFO?: string;
   VIP_COUPON_CODES?: string;
+  STORE_URL?: string;
+  STORE_PIN_URL?: string;
+  STORE_ROYAL_URL?: string;
+  STORE_VIP_URL?: string;
+  STORE_SEAL_URL?: string;
+  STORE_WEBHOOK_SECRET?: string;
+  ADMIN_SECRET?: string;
 }

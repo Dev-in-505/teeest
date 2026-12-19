@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { publicPaymentUrl, publicStcPayInfo } from "../../src/shared/payments";
 import {
+  normalizeRedeemCode,
+  perkFromProductName,
+  publicStoreUrl,
+  rmzCodesTxt,
+  storeLinksFromEnv,
+  suggestCategory,
+} from "../../src/shared/store";
+import {
   categoryFromQuery,
   likePattern,
   sanitizeAuthorName,
@@ -8,7 +16,7 @@ import {
   sanitizeSearchQuery,
   sanitizeWishText,
 } from "../../src/shared/wishes";
-import { sha256Hex, timingSafeEqual } from "../../src/worker/crypto";
+import { hmacSha256Hex, sha256Hex, timingSafeEqual } from "../../src/worker/crypto";
 import { applySecurityHeaders, isolateRateLimit, SECURITY_HEADERS } from "../../src/worker/security";
 import { stripDangerousKeys } from "../../src/worker/validate";
 
@@ -35,6 +43,43 @@ describe("wish validators", () => {
     expect(publicPaymentUrl("http://evil.example")).toBeNull();
     expect(publicPaymentUrl("javascript:alert(1)")).toBeNull();
     expect(publicStcPayInfo("  05xxxxxxxx  ")).toBe("05xxxxxxxx");
+  });
+});
+
+describe("store helpers and smart category", () => {
+  it("normalizes RMZ-ready redemption codes and product names", () => {
+    expect(normalizeRedeemCode(" mkt-pin-ab12-cd34 ")).toBe("MKT-PIN-AB12-CD34");
+    expect(normalizeRedeemCode("MKT VIP 9999 AAAA")).toBe("MKT-VIP-9999-AAAA");
+    expect(normalizeRedeemCode("nope")).toBeNull();
+    expect(perkFromProductName("تثبيت الرسالة في الأعلى")).toBe("pin");
+    expect(perkFromProductName("Royal Gold Card")).toBe("royal");
+    expect(rmzCodesTxt(["MKT-PIN-AAAA-BBBB", "MKT-VIP-CCCC-DDDD"])).toBe("MKT-PIN-AAAA-BBBB\nMKT-VIP-CCCC-DDDD\n");
+  });
+
+  it("only exposes https RMZ store links and falls back to STORE_URL", () => {
+    expect(publicStoreUrl("https://maktoub.rmz.gg")).toBe("https://maktoub.rmz.gg");
+    expect(publicStoreUrl("http://evil.example")).toBeNull();
+    const links = storeLinksFromEnv({ STORE_URL: "https://maktoub.rmz.gg", STORE_PIN_URL: "https://maktoub.rmz.gg/pin" });
+    expect(links.ready).toBe(true);
+    expect(links.pin).toBe("https://maktoub.rmz.gg/pin");
+    expect(links.vip).toBe("https://maktoub.rmz.gg");
+    expect(storeLinksFromEnv({}).ready).toBe(false);
+  });
+
+  it("suggests Arabic and English categories from tone", () => {
+    expect(suggestCategory("اللهم ارزقنا راحة البال والتيسير")).toBe("prayer");
+    expect(suggestCategory("نصيحة اليوم: لا تنس الكلمة الطيبة")).toBe("advice");
+    expect(suggestCategory("فضفضة قصيرة لأني تعبت اليوم")).toBe("thought");
+    expect(suggestCategory("أتمنى لكم أياماً هادئة وجميلة")).toBe("wish");
+    expect(suggestCategory("شكرا لكل من مر من هنا أحبك")).toBe("message");
+    expect(suggestCategory("I hope you have a calm day")).toBe("wish");
+    expect(suggestCategory("hi")).toBeNull();
+  });
+
+  it("signs webhook bodies with HMAC-SHA256", async () => {
+    const signature = await hmacSha256Hex("secret", '{"event":"order.created"}');
+    expect(signature).toHaveLength(64);
+    expect(timingSafeEqual(signature, await hmacSha256Hex("secret", '{"event":"order.created"}'))).toBe(true);
   });
 });
 

@@ -1,4 +1,5 @@
 import type { PaymentConfig } from "../shared/payments";
+import type { StoreLinks, StorePerk } from "../shared/store";
 import type {
   HintUnlock,
   PrivateReply,
@@ -15,6 +16,7 @@ import type {
 export interface ConfigResponse {
   ok: true;
   payments: PaymentConfig;
+  store: StoreLinks;
   developer: { nameAr: string; nameEn: string; x: string };
 }
 
@@ -25,6 +27,7 @@ export interface WishListResponse {
   totalLikes: number;
   todayCount: number;
   wishes: PublicWish[];
+  suggestions: string[];
 }
 
 async function parse<T>(response: Response): Promise<T> {
@@ -52,7 +55,11 @@ export function deviceId(): string {
 }
 
 export async function fetchConfig(): Promise<ConfigResponse> {
-  return parse(await fetch("/api/config"));
+  const data = await parse<ConfigResponse>(await fetch("/api/config"));
+  return {
+    ...data,
+    store: data.store ?? { url: null, pin: null, royal: null, vip: null, seal: null, ready: false, platform: "rmz" },
+  };
 }
 
 export async function fetchWishes(params: {
@@ -104,11 +111,16 @@ export async function createWish(input: {
   hintUnlock?: HintUnlock;
   quizQuestion?: string;
   quizAnswer?: string;
+  vipToken?: string;
 }): Promise<{ wish: PublicWish; deleteToken: string; total: number }> {
   return parse(
     await fetch("/api/wishes", {
       method: "POST",
-      headers: { "content-type": "application/json", ...deviceHeaders() },
+      headers: {
+        "content-type": "application/json",
+        ...deviceHeaders(),
+        ...(input.vipToken ? { "x-vip-token": input.vipToken } : {}),
+      },
       body: JSON.stringify(input),
     }),
   );
@@ -272,6 +284,74 @@ export async function sendSupport(kind: string, text: string): Promise<void> {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ kind, text }),
+    }),
+  );
+}
+
+export async function fetchHighlights(): Promise<{ pinned: PublicWish[]; loved: PublicWish[]; trending: TrendName[] }> {
+  return parse(await fetch("/api/highlights"));
+}
+
+export async function redeemStoreCode(input: { code: string; wishId?: string }): Promise<{
+  perk: StorePerk;
+  wish?: PublicWish;
+  vipToken?: string;
+  pinsRemaining?: number;
+  message: string;
+}> {
+  return parse(
+    await fetch("/api/store/redeem", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+    }),
+  );
+}
+
+export async function useVipPerk(input: { vipToken: string; wishId: string; action: "pin" | "royal" | "seal" }): Promise<{
+  wish: PublicWish;
+  pinsRemaining: number;
+}> {
+  return parse(
+    await fetch("/api/store/vip", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-vip-token": input.vipToken },
+      body: JSON.stringify(input),
+    }),
+  );
+}
+
+function adminHeaders(secret: string): HeadersInit {
+  return { "content-type": "application/json", authorization: `Bearer ${secret}` };
+}
+
+export async function fetchAdminCodes(secret: string, perk?: string): Promise<{
+  stats: { total: number; redeemed: number; active: number; revoked: number };
+  unused: Array<{ code: string; perk: StorePerk; expiresAt: number | null; maxUses: number; usedCount: number }>;
+}> {
+  const search = perk ? `?perk=${encodeURIComponent(perk)}` : "";
+  return parse(await fetch(`/api/admin/codes${search}`, { headers: adminHeaders(secret) }));
+}
+
+export async function generateAdminCodes(
+  secret: string,
+  input: { perk: StorePerk; count: number; expiresInDays?: number; maxUses?: number },
+): Promise<{ perk: StorePerk; codes: string[]; expiresAt: number | null }> {
+  return parse(
+    await fetch("/api/admin/codes", {
+      method: "POST",
+      headers: adminHeaders(secret),
+      body: JSON.stringify(input),
+    }),
+  );
+}
+
+export async function revokeAdminCodes(secret: string, codes: string[]): Promise<{ revoked: number }> {
+  return parse(
+    await fetch("/api/admin/codes/revoke", {
+      method: "POST",
+      headers: adminHeaders(secret),
+      body: JSON.stringify({ codes }),
     }),
   );
 }
