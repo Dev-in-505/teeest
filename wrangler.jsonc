@@ -15,7 +15,8 @@
     "bindings": [
       { "name": "GAME_ROOM", "class_name": "GameRoom" },
       { "name": "MATCHMAKER", "class_name": "Matchmaker" },
-      { "name": "ACCOUNT_HUB", "class_name": "AccountHub" }
+      { "name": "ACCOUNT_HUB", "class_name": "AccountHub" },
+      { "name": "WISH_WALL", "class_name": "WishWall" }
     ]
   },
   "migrations": [
@@ -26,6 +27,10 @@
     {
       "tag": "v2",
       "new_sqlite_classes": ["AccountHub"]
+    },
+    {
+      "tag": "v3",
+      "new_sqlite_classes": ["WishWall"]
     }
   ],
   "observability": {

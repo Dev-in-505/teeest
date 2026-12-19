@@ -1,130 +1,117 @@
-import type {
-  FriendCard,
-  FriendRequestCard,
-  GameInvite,
-  LeaderboardRow,
-  MatchHistoryItem,
-  PaymentConfig,
-  PresenceStats,
-  PublicUser,
-  QuestState,
-} from "../shared/accounts";
-import type { AvatarId } from "../shared/avatars";
-import type { GameId, GameOptions } from "../shared/types";
+import type { PaymentConfig } from "../shared/payments";
+import type { PublicReply, PublicWish, WishCategory, WishSort, WishTheme } from "../shared/wishes";
 
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    credentials: "include",
-    ...init,
-    headers: {
-      ...(init?.body ? { "content-type": "application/json" } : {}),
-      ...(init?.headers ?? {}),
-    },
-  });
-  const data = (await res.json()) as T & { ok?: boolean; error?: string };
-  if (!res.ok || data.ok === false) {
-    const error = new Error(data.error || "request_failed") as Error & { status: number; code: string };
-    error.status = res.status;
-    error.code = data.error || "request_failed";
+export interface ConfigResponse {
+  ok: true;
+  payments: PaymentConfig;
+  developer: { nameAr: string; nameEn: string; x: string };
+}
+
+export interface WishListResponse {
+  ok: true;
+  total: number;
+  filteredTotal: number;
+  totalLikes: number;
+  todayCount: number;
+  wishes: PublicWish[];
+}
+
+async function parse<T>(response: Response): Promise<T> {
+  const data = (await response.json()) as T & { ok?: boolean; error?: string };
+  if (!response.ok || data.ok === false) {
+    const error = new Error(data.error || "request_failed") as Error & { status: number; code?: string };
+    error.status = response.status;
+    error.code = data.error;
     throw error;
   }
   return data;
 }
 
-export interface MeBundle {
-  user: PublicUser | null;
-  history?: MatchHistoryItem[];
-  quests?: QuestState[];
-  invites?: GameInvite[];
-  friends?: FriendCard[];
-  incoming?: FriendRequestCard[];
-  outgoing?: FriendRequestCard[];
+export async function fetchConfig(): Promise<ConfigResponse> {
+  return parse(await fetch("/api/config"));
 }
 
-export function fetchMe(): Promise<MeBundle> {
-  return api<MeBundle>("/api/auth/me");
+export async function fetchWishes(params: {
+  q?: string;
+  category?: string;
+  sort?: WishSort;
+  limit?: number;
+  offset?: number;
+}): Promise<WishListResponse> {
+  const search = new URLSearchParams();
+  if (params.q) search.set("q", params.q);
+  if (params.category) search.set("category", params.category);
+  if (params.sort) search.set("sort", params.sort);
+  search.set("limit", String(params.limit ?? 30));
+  search.set("offset", String(params.offset ?? 0));
+  return parse(await fetch(`/api/wishes?${search}`));
 }
 
-export function signup(username: string, password: string, displayName: string): Promise<{ user: PublicUser }> {
-  return api("/api/auth/signup", { method: "POST", body: JSON.stringify({ username, password, displayName }) });
+export async function fetchWish(id: string): Promise<PublicWish> {
+  const data = await parse<{ ok: true; wish: PublicWish }>(await fetch(`/api/wishes/${encodeURIComponent(id)}`));
+  return data.wish;
 }
 
-export function signin(username: string, password: string): Promise<{ user: PublicUser }> {
-  return api("/api/auth/signin", { method: "POST", body: JSON.stringify({ username, password }) });
+export async function fetchRandomWish(excludeId?: string): Promise<PublicWish> {
+  const search = excludeId ? `?exclude=${encodeURIComponent(excludeId)}` : "";
+  const data = await parse<{ ok: true; wish: PublicWish }>(await fetch(`/api/wishes/random${search}`));
+  return data.wish;
 }
 
-export function signout(): Promise<{ ok: boolean }> {
-  return api("/api/auth/signout", { method: "POST" });
+export async function createWish(input: {
+  text: string;
+  authorName?: string;
+  isAnonymous: boolean;
+  category: WishCategory;
+  theme: WishTheme;
+}): Promise<{ wish: PublicWish; deleteToken: string; total: number }> {
+  return parse(
+    await fetch("/api/wishes", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+    }),
+  );
 }
 
-export function saveAccountProfile(displayName: string, avatar: AvatarId): Promise<{ user: PublicUser }> {
-  return api("/api/auth/profile", { method: "PATCH", body: JSON.stringify({ displayName, avatar }) });
+export async function likeWish(id: string): Promise<{ id: string; likes: number }> {
+  return parse(await fetch(`/api/wishes/${encodeURIComponent(id)}/like`, { method: "POST" }));
 }
 
-export function recordBotProgress(gameId: GameId, result: "win" | "loss" | "draw") {
-  return api<{ user: PublicUser; quests: QuestState[] }>("/api/progress", {
-    method: "POST",
-    body: JSON.stringify({ gameId, result, mode: "bot" }),
-  });
+export async function deleteWish(id: string, deleteToken: string): Promise<{ id: string; total: number }> {
+  return parse(
+    await fetch(`/api/wishes/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+      headers: { "x-delete-token": deleteToken },
+    }),
+  );
 }
 
-export function searchPlayers(query: string) {
-  return api<{ rows: Array<Omit<FriendCard, "friendshipId">> }>(`/api/friends/search?q=${encodeURIComponent(query)}`);
+export async function fetchReplies(wishId: string): Promise<PublicReply[]> {
+  const data = await parse<{ ok: true; replies: PublicReply[] }>(
+    await fetch(`/api/wishes/${encodeURIComponent(wishId)}/replies`),
+  );
+  return data.replies;
 }
 
-export function requestFriend(query: string) {
-  return api("/api/friends/request", { method: "POST", body: JSON.stringify({ query }) });
+export async function createReply(
+  wishId: string,
+  input: { text: string; authorName?: string; isAnonymous: boolean },
+): Promise<{ reply: PublicReply; deleteToken: string; replyCount: number }> {
+  return parse(
+    await fetch(`/api/wishes/${encodeURIComponent(wishId)}/replies`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+    }),
+  );
 }
 
-export function acceptFriend(id: string) {
-  return api("/api/friends/accept", { method: "POST", body: JSON.stringify({ id }) });
-}
-
-export function declineFriend(id: string) {
-  return api("/api/friends/decline", { method: "POST", body: JSON.stringify({ id }) });
-}
-
-export function removeFriend(id: string) {
-  return api("/api/friends/remove", { method: "POST", body: JSON.stringify({ id }) });
-}
-
-export function inviteFriend(friendUserId: string, gameId: GameId, options: GameOptions) {
-  return api<{ code: string; gameId: GameId; options: GameOptions }>("/api/friends/invite", {
-    method: "POST",
-    body: JSON.stringify({ friendUserId, gameId, options }),
-  });
-}
-
-export function dismissInvite(id: string) {
-  return api("/api/invites/dismiss", { method: "POST", body: JSON.stringify({ id }) });
-}
-
-export function fetchLeaderboard(sort: "xp" | "wins" | "streak") {
-  return api<{ rows: LeaderboardRow[] }>(`/api/leaderboard?sort=${sort}`);
-}
-
-export function fetchConfig() {
-  return api<{ payments: PaymentConfig }>("/api/config");
-}
-
-export function heartbeat(guest: string) {
-  return api<PresenceStats & { ok: boolean }>("/api/presence/heartbeat", {
-    method: "POST",
-    body: JSON.stringify({ guestId: guest }),
-  });
-}
-
-export function fetchPresence() {
-  return api<PresenceStats & { ok: boolean }>("/api/presence");
-}
-
-export function guestId(): string {
-  const key = "saha:guest";
-  const existing = localStorage.getItem(key);
-  if (existing && /^[A-Za-z0-9_-]{8,64}$/.test(existing)) return existing;
-  const bytes = new Uint8Array(12);
-  crypto.getRandomValues(bytes);
-  const next = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  localStorage.setItem(key, next);
-  return next;
+export async function deleteReply(wishId: string, replyId: string, deleteToken: string): Promise<{ replyCount: number }> {
+  return parse(
+    await fetch(`/api/wishes/${encodeURIComponent(wishId)}/replies/${encodeURIComponent(replyId)}`, {
+      method: "DELETE",
+      headers: { "x-delete-token": deleteToken },
+    }),
+  );
 }

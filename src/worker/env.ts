@@ -1,13 +1,12 @@
-import type { AccountHub } from "./account-hub";
-import type { GameRoom } from "./room";
-import type { Matchmaker } from "./matchmaker";
+import type { AccountHub, GameRoom, Matchmaker } from "./legacy";
+import type { WishWall } from "./wish-wall";
 
 export interface Env {
   GAME_ROOM: DurableObjectNamespace<GameRoom>;
   MATCHMAKER: DurableObjectNamespace<Matchmaker>;
   ACCOUNT_HUB: DurableObjectNamespace<AccountHub>;
+  WISH_WALL: DurableObjectNamespace<WishWall>;
   ASSETS: Fetcher;
-  SESSION_SECRET?: string;
   STRIPE_PAYMENT_LINK?: string;
   PAYPAL_ME_URL?: string;
   MOYASAR_PAYMENT_URL?: string;

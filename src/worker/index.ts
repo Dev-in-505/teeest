@@ -1,23 +1,12 @@
-import { generateRoomCode, isRoomCode, normalizeRoomCode } from "../shared/codes";
-import {
-  SESSION_COOKIE,
-  publicPaymentUrl,
-  publicStcPayInfo,
-  type PaymentConfig,
-} from "../shared/accounts";
-import { cryptoRng } from "../shared/rng";
-import { isGameId, normalizeOptions } from "../shared/types";
-import { AccountHub, hubStub } from "./account-hub";
+import { publicPaymentUrl, publicStcPayInfo, type PaymentConfig } from "../shared/payments";
+import { isWishId } from "../shared/wishes";
 import type { Env } from "./env";
-import { GameRoom } from "./room";
-import { Matchmaker } from "./matchmaker";
+import { AccountHub, GameRoom, Matchmaker } from "./legacy";
 import { applySecurityHeaders, clientIp, isolateRateLimit } from "./security";
-import { clearSessionCookie, parseCookie, readJsonBody, sessionCookie } from "./validate";
+import { readJsonBody } from "./validate";
+import { WishWall, wallStub } from "./wish-wall";
 
-export { GameRoom, Matchmaker, AccountHub };
-
-const rng = cryptoRng();
-const SESSION_MAX_AGE = 30 * 24 * 60 * 60;
+export { GameRoom, Matchmaker, AccountHub, WishWall };
 
 function json(data: unknown, status = 200, extra?: HeadersInit): Response {
   const headers = new Headers(extra);
@@ -36,20 +25,16 @@ function paymentConfig(env: Env): PaymentConfig {
   };
 }
 
-async function currentUser(request: Request, env: Env) {
-  return hubStub(env).resolveSession(request.headers.get("Cookie"));
-}
-
-async function requireUser(request: Request, env: Env) {
-  const user = await currentUser(request, env);
-  if (!user) return { user: null, error: json({ ok: false, error: "unauth" }, 401) };
-  return { user, error: null };
-}
-
 async function limit(env: Env, request: Request, bucket: string, max: number, windowMs: number): Promise<boolean> {
   const ip = clientIp(request);
   if (!isolateRateLimit(`${bucket}:${ip}`, max, windowMs)) return false;
-  return hubStub(env).rateLimit(`${bucket}:${ip}`, max, windowMs);
+  return wallStub(env).rateLimit(`${bucket}:${ip}`, max, windowMs);
+}
+
+function deleteTokenFrom(request: Request, body: Record<string, unknown>): string | null {
+  const header = request.headers.get("x-delete-token");
+  if (header) return header.trim();
+  return typeof body.deleteToken === "string" ? body.deleteToken.trim() : null;
 }
 
 export default {
@@ -68,236 +53,121 @@ async function handle(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
 
   if (url.pathname === "/api/health") {
-    return json({ ok: true, service: "saha-arcade", version: "2.0.0", now: Date.now() });
+    return json({ ok: true, service: "saha-arcade", version: "3.0.0", app: "wishes-wall" });
   }
 
   if (url.pathname === "/api/config" && request.method === "GET") {
-    return json({ ok: true, payments: paymentConfig(env), developer: { nameAr: "ابو قحط", nameEn: "Abu Qaht", x: "https://x.com/plhkla?s=11" } });
-  }
-
-  if (url.pathname === "/api/presence" && request.method === "GET") {
-    const stats = await hubStub(env).presenceStats();
-    return json({ ok: true, ...stats });
-  }
-
-  if (url.pathname === "/api/presence/heartbeat" && request.method === "POST") {
-    if (!(await limit(env, request, "heartbeat", 30, 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
-    const user = await currentUser(request, env);
-    const body = await readJsonBody(request);
-    const guestId = typeof body.guestId === "string" && /^[A-Za-z0-9_-]{8,64}$/.test(body.guestId) ? `guest:${body.guestId}` : null;
-    if (user && guestId) await hubStub(env).dropPresence(guestId);
-    await hubStub(env).heartbeat(user?.id ?? guestId ?? `guest:${clientIp(request)}`);
-    const stats = await hubStub(env).presenceStats();
-    return json({ ok: true, ...stats });
-  }
-
-  if (url.pathname === "/api/leaderboard" && request.method === "GET") {
-    const rows = await hubStub(env).leaderboard(url.searchParams.get("sort"));
-    return json({ ok: true, rows });
-  }
-
-  if (url.pathname === "/api/auth/signup" && request.method === "POST") {
-    if (!(await limit(env, request, "auth", 8, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
-    const body = await readJsonBody(request);
-    const result = await hubStub(env).signup({
-      username: body.username,
-      password: body.password,
-      displayName: body.displayName,
-      avatar: body.avatar,
-    });
-    if (!result.ok) return json({ ok: false, error: result.error }, result.error === "username_taken" ? 409 : 400);
-    return json({ ok: true, user: result.user }, 200, { "set-cookie": sessionCookie(result.cookieValue, request, SESSION_MAX_AGE) });
-  }
-
-  if (url.pathname === "/api/auth/signin" && request.method === "POST") {
-    if (!(await limit(env, request, "auth", 8, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
-    const body = await readJsonBody(request);
-    const result = await hubStub(env).signin({ username: body.username, password: body.password });
-    if (!result.ok) return json({ ok: false, error: result.error }, 401);
-    return json({ ok: true, user: result.user }, 200, { "set-cookie": sessionCookie(result.cookieValue, request, SESSION_MAX_AGE) });
-  }
-
-  if (url.pathname === "/api/auth/signout" && request.method === "POST") {
-    await hubStub(env).signout(request.headers.get("Cookie"));
-    return json({ ok: true }, 200, { "set-cookie": clearSessionCookie(request) });
-  }
-
-  if (url.pathname === "/api/auth/me" && request.method === "GET") {
-    const user = await currentUser(request, env);
-    if (!user) return json({ ok: true, user: null });
-    const bundle = await hubStub(env).meBundle(user.id);
-    return json({ ok: true, ...bundle });
-  }
-
-  if (url.pathname === "/api/auth/profile" && request.method === "PATCH") {
-    const auth = await requireUser(request, env);
-    if (!auth.user) return auth.error!;
-    const body = await readJsonBody(request);
-    const updated = await hubStub(env).updateProfile(auth.user.id, { displayName: body.displayName, avatar: body.avatar });
-    if ("error" in updated) return json({ ok: false, error: updated.error }, 401);
-    return json({ ok: true, user: updated });
-  }
-
-  if (url.pathname === "/api/progress" && request.method === "POST") {
-    const auth = await requireUser(request, env);
-    if (!auth.user) return auth.error!;
-    if (!(await limit(env, request, "progress", 20, 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
-    const body = await readJsonBody(request);
-    if (body.mode !== "bot") return json({ ok: false, error: "bad_mode" }, 400);
-    const recorded = await hubStub(env).recordMatch(auth.user.id, { gameId: body.gameId, result: body.result, mode: "bot" });
-    if ("error" in recorded) return json({ ok: false, error: recorded.error }, 400);
-    return json({ ok: true, ...recorded });
-  }
-
-  if (url.pathname === "/api/friends/search" && request.method === "GET") {
-    const auth = await requireUser(request, env);
-    if (!auth.user) return auth.error!;
-    const rows = await hubStub(env).searchPlayers(auth.user.id, url.searchParams.get("q"));
-    return json({ ok: true, rows });
-  }
-
-  if (url.pathname === "/api/friends/request" && request.method === "POST") {
-    const auth = await requireUser(request, env);
-    if (!auth.user) return auth.error!;
-    if (!(await limit(env, request, "friends", 20, 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
-    const body = await readJsonBody(request);
-    const result = await hubStub(env).requestFriend(auth.user.id, body.query);
-    if (!result.ok) return json({ ok: false, error: result.error }, 400);
-    return json({ ok: true });
-  }
-
-  if (url.pathname === "/api/friends/accept" && request.method === "POST") {
-    const auth = await requireUser(request, env);
-    if (!auth.user) return auth.error!;
-    const body = await readJsonBody(request);
-    const result = await hubStub(env).respondFriend(auth.user.id, body.id, true);
-    if (!result.ok) return json({ ok: false, error: result.error }, 400);
-    return json({ ok: true });
-  }
-
-  if (url.pathname === "/api/friends/decline" && request.method === "POST") {
-    const auth = await requireUser(request, env);
-    if (!auth.user) return auth.error!;
-    const body = await readJsonBody(request);
-    const result = await hubStub(env).respondFriend(auth.user.id, body.id, false);
-    if (!result.ok) return json({ ok: false, error: result.error }, 400);
-    return json({ ok: true });
-  }
-
-  if (url.pathname === "/api/friends/remove" && request.method === "POST") {
-    const auth = await requireUser(request, env);
-    if (!auth.user) return auth.error!;
-    const body = await readJsonBody(request);
-    const result = await hubStub(env).removeFriend(auth.user.id, body.id);
-    if (!result.ok) return json({ ok: false, error: result.error }, 400);
-    return json({ ok: true });
-  }
-
-  if (url.pathname === "/api/friends/invite" && request.method === "POST") {
-    const auth = await requireUser(request, env);
-    if (!auth.user) return auth.error!;
-    if (!(await limit(env, request, "invite", 12, 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
-    const body = await readJsonBody(request);
-    const gameId = typeof body.gameId === "string" ? body.gameId : "";
-    if (!isGameId(gameId)) return json({ ok: false, error: "bad_game" }, 400);
-    const options = normalizeOptions(gameId, body.options);
-    let code = "";
-    for (let attempt = 0; attempt < 8; attempt++) {
-      const next = generateRoomCode(rng);
-      const stub = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(next));
-      const existing = await stub.info();
-      if (existing) continue;
-      const init = await stub.init({ code: next, gameId, options });
-      if (init.ok) {
-        code = next;
-        break;
-      }
-    }
-    if (!code) return json({ ok: false, error: "create_failed" }, 500);
-    const invited = await hubStub(env).createInvite(auth.user.id, body.friendUserId, code, gameId);
-    if (!invited.ok) return json({ ok: false, error: invited.error }, 400);
-    return json({ ok: true, code, gameId, options, invite: invited.invite });
-  }
-
-  if (url.pathname === "/api/invites/dismiss" && request.method === "POST") {
-    const auth = await requireUser(request, env);
-    if (!auth.user) return auth.error!;
-    const body = await readJsonBody(request);
-    await hubStub(env).dismissInvite(auth.user.id, body.id);
-    return json({ ok: true });
-  }
-
-  if (url.pathname === "/api/rooms" && request.method === "POST") {
-    if (!(await limit(env, request, "rooms", 20, 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
-    const body = await readJsonBody(request);
-    const gameId = typeof body.gameId === "string" ? body.gameId : "";
-    if (!isGameId(gameId)) return json({ ok: false, error: "bad_game" }, 400);
-    const options = normalizeOptions(gameId, body.options);
-
-    for (let attempt = 0; attempt < 8; attempt++) {
-      const code = generateRoomCode(rng);
-      const stub = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(code));
-      const existing = await stub.info();
-      if (existing) continue;
-      const init = await stub.init({ code, gameId, options });
-      if (init.ok) return json({ ok: true, code, gameId, options });
-    }
-    return json({ ok: false, error: "create_failed" }, 500);
-  }
-
-  const roomApi = url.pathname.match(/^\/api\/rooms\/([^/]+)$/);
-  if (roomApi && request.method === "GET") {
-    const code = normalizeRoomCode(decodeURIComponent(roomApi[1] ?? ""));
-    if (!isRoomCode(code)) return json({ ok: false, error: "bad_code" }, 400);
-    const stub = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(code));
-    const snapshot = await stub.info();
-    if (!snapshot || snapshot.status === "abandoned") return json({ ok: false, error: "not_found" }, 404);
     return json({
       ok: true,
-      code: snapshot.code,
-      gameId: snapshot.gameId,
-      options: snapshot.options,
-      status: snapshot.status,
-      players: snapshot.players,
+      payments: paymentConfig(env),
+      developer: { nameAr: "ابو قحط", nameEn: "Abu Qaht", x: "https://x.com/plhkla?s=11" },
     });
   }
 
-  const roomWs = url.pathname.match(/^\/ws\/room\/([^/]+)$/);
-  if (roomWs) {
-    if (!(await limit(env, request, "ws", 40, 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
-    const code = normalizeRoomCode(decodeURIComponent(roomWs[1] ?? ""));
-    if (!isRoomCode(code)) return json({ ok: false, error: "bad_code" }, 400);
-    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
-      return json({ ok: false, error: "expected_websocket" }, 426);
-    }
-    const stub = env.GAME_ROOM.get(env.GAME_ROOM.idFromName(code));
-    const snapshot = await stub.info();
-    if (!snapshot || snapshot.status === "abandoned") return json({ ok: false, error: "not_found" }, 404);
-    return stub.fetch(request);
-  }
-
-  const matchWs = url.pathname.match(/^\/ws\/match\/([^/]+)$/);
-  if (matchWs) {
-    if (!(await limit(env, request, "ws", 40, 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
-    const gameId = decodeURIComponent(matchWs[1] ?? "");
-    if (!isGameId(gameId)) return json({ ok: false, error: "bad_game" }, 400);
-    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
-      return json({ ok: false, error: "expected_websocket" }, 426);
-    }
-    const options = normalizeOptions(gameId, {
-      tttMode: url.searchParams.get("tttMode") === "classic" ? "classic" : "infinite",
+  if (url.pathname === "/api/wishes" && request.method === "GET") {
+    const result = await wallStub(env).list({
+      q: url.searchParams.get("q"),
+      category: url.searchParams.get("category"),
+      sort: url.searchParams.get("sort"),
+      limit: url.searchParams.get("limit"),
+      offset: url.searchParams.get("offset"),
     });
-    const key = gameId === "tictactoe" ? `tictactoe:${options.tttMode}` : gameId;
-    const stub = env.MATCHMAKER.get(env.MATCHMAKER.idFromName(key));
-    const forward = new URL(request.url);
-    forward.searchParams.set("game", gameId);
-    return stub.fetch(new Request(forward, request));
+    return json({ ok: true, ...result });
   }
 
-  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/ws/")) {
+  if (url.pathname === "/api/wishes" && request.method === "POST") {
+    if (!(await limit(env, request, "wish-create", 6, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const body = await readJsonBody(request);
+    const created = await wallStub(env).createWish({
+      text: body.text,
+      authorName: body.authorName,
+      isAnonymous: body.isAnonymous,
+      category: body.category,
+      theme: body.theme,
+    });
+    if (!created.ok) return json({ ok: false, error: created.error }, 400);
+    return json({ ok: true, wish: created.wish, deleteToken: created.deleteToken, total: created.total });
+  }
+
+  if (url.pathname === "/api/wishes/random" && request.method === "GET") {
+    const exclude = url.searchParams.get("exclude");
+    const wish = await wallStub(env).randomWish(exclude && isWishId(exclude) ? exclude : null);
+    if (!wish) return json({ ok: false, error: "empty" }, 404);
+    return json({ ok: true, wish });
+  }
+
+  const repliesMatch = url.pathname.match(/^\/api\/wishes\/([^/]+)\/replies(?:\/([^/]+))?$/);
+  if (repliesMatch) {
+    const wishId = decodeURIComponent(repliesMatch[1] ?? "");
+    const replyId = repliesMatch[2] ? decodeURIComponent(repliesMatch[2]) : null;
+    if (!isWishId(wishId) || (replyId && !isWishId(replyId))) return json({ ok: false, error: "bad_id" }, 400);
+
+    if (!replyId && request.method === "GET") {
+      const replies = await wallStub(env).listReplies(wishId);
+      if (!replies) return json({ ok: false, error: "not_found" }, 404);
+      return json({ ok: true, replies });
+    }
+
+    if (!replyId && request.method === "POST") {
+      if (!(await limit(env, request, "wish-reply", 12, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+      const body = await readJsonBody(request);
+      const created = await wallStub(env).createReply(wishId, {
+        text: body.text,
+        authorName: body.authorName,
+        isAnonymous: body.isAnonymous,
+      });
+      if (!created.ok) return json({ ok: false, error: created.error }, created.error === "not_found" ? 404 : 400);
+      return json({ ok: true, reply: created.reply, deleteToken: created.deleteToken, replyCount: created.replyCount });
+    }
+
+    if (replyId && request.method === "DELETE") {
+      if (!(await limit(env, request, "wish-delete", 20, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+      const body = request.headers.get("content-type")?.includes("application/json") ? await readJsonBody(request) : {};
+      const deleted = await wallStub(env).deleteReply(wishId, replyId, deleteTokenFrom(request, body));
+      if (!deleted.ok) {
+        const status = deleted.error === "not_found" ? 404 : deleted.error === "forbidden" ? 403 : 400;
+        return json({ ok: false, error: deleted.error }, status);
+      }
+      return json({ ok: true, id: deleted.id, replyCount: deleted.replyCount });
+    }
+  }
+
+  const likeMatch = url.pathname.match(/^\/api\/wishes\/([^/]+)\/like$/);
+  if (likeMatch && request.method === "POST") {
+    const wishId = decodeURIComponent(likeMatch[1] ?? "");
+    if (!isWishId(wishId)) return json({ ok: false, error: "bad_id" }, 400);
+    if (!(await limit(env, request, "wish-like", 40, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const liked = await wallStub(env).likeWish(wishId, `ip:${clientIp(request)}`);
+    if (!liked.ok) return json({ ok: false, error: liked.error }, 404);
+    return json({ ok: true, id: liked.id, likes: liked.likes });
+  }
+
+  const wishMatch = url.pathname.match(/^\/api\/wishes\/([^/]+)$/);
+  if (wishMatch) {
+    const wishId = decodeURIComponent(wishMatch[1] ?? "");
+    if (!isWishId(wishId)) return json({ ok: false, error: "bad_id" }, 400);
+
+    if (request.method === "GET") {
+      const wish = await wallStub(env).getWish(wishId);
+      if (!wish) return json({ ok: false, error: "not_found" }, 404);
+      return json({ ok: true, wish });
+    }
+
+    if (request.method === "DELETE") {
+      if (!(await limit(env, request, "wish-delete", 20, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+      const body = request.headers.get("content-type")?.includes("application/json") ? await readJsonBody(request) : {};
+      const deleted = await wallStub(env).deleteWish(wishId, deleteTokenFrom(request, body));
+      if (!deleted.ok) {
+        const status = deleted.error === "not_found" ? 404 : deleted.error === "forbidden" ? 403 : 400;
+        return json({ ok: false, error: deleted.error }, status);
+      }
+      return json({ ok: true, id: deleted.id, total: deleted.total });
+    }
+  }
+
+  if (url.pathname.startsWith("/api/")) {
     return json({ ok: false, error: "not_found" }, 404);
   }
 
-  void parseCookie(request.headers.get("Cookie"), SESSION_COOKIE);
   return env.ASSETS.fetch(request);
 }
