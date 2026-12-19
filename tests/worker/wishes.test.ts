@@ -112,6 +112,38 @@ describe("wishes wall", () => {
     expect(popular.status).toBe(200);
   });
 
+  it("stores an optional recipient and finds letters by name", async () => {
+    const marker = `مستلم${crypto.randomUUID().slice(0, 6)}`;
+    const created = await post("/api/wishes", {
+      text: "رسالة مهدأة لاسم يمكن البحث عنه",
+      recipientName: marker,
+      category: "message",
+      theme: "gold",
+    });
+    expect(created.status).toBe(200);
+    const body = (await created.json()) as { wish: { recipientName: string } };
+    expect(body.wish.recipientName).toBe(marker);
+    const found = (await (await get(`/api/wishes?name=${encodeURIComponent(marker)}`)).json()) as {
+      filteredTotal: number;
+      wishes: Array<{ recipientName: string }>;
+    };
+    expect(found.filteredTotal).toBeGreaterThanOrEqual(1);
+    expect(found.wishes.some((wish) => wish.recipientName === marker)).toBe(true);
+  });
+
+  it("creates a private reply code and accepts a coded reply", async () => {
+    const created = (await (
+      await post("/api/wishes", { text: "رسالة برمز للرد الخاص", withReplyCode: true, recipientName: "فهد" })
+    ).json()) as { wish: { replyCode: string | null } };
+    expect(created.wish.replyCode).toMatch(/^[A-Z]{4}-[0-9]{4}$/);
+    const reply = await post("/api/codes/reply", { code: created.wish.replyCode, text: "رد خاص لصاحب الرمز" });
+    expect(reply.status).toBe(200);
+    const inbox = await get(`/api/codes/inbox?code=${encodeURIComponent(created.wish.replyCode || "")}`);
+    expect(inbox.status).toBe(200);
+    const inboxBody = (await inbox.json()) as { replies: Array<{ text: string }> };
+    expect(inboxBody.replies.some((item) => item.text.includes("رد خاص"))).toBe(true);
+  });
+
   it("likes a wish, returns a random wish, and fetches by id", async () => {
     const created = (await (await post("/api/wishes", { text: "أمنية للتفاعل والعشوائية", category: "wish", theme: "rose" })).json()) as {
       wish: { id: string; likes: number };

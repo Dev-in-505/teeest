@@ -3,7 +3,7 @@
   "version": "3.0.0",
   "private": true,
   "type": "module",
-  "description": "رسالة أو أمنية — جدار رسائل وأمنيات سريع على Cloudflare Workers",
+  "description": "مَكتوب | رسائل وأمنيات — جدار رسائل وأمنيات سريع على Cloudflare Workers",
   "scripts": {
     "dev": "npm run build:client && wrangler dev --local --ip 127.0.0.1 --port 8787",
     "dev:client": "vite",

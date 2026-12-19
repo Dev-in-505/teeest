@@ -1,18 +1,45 @@
-import { WISH_CATEGORIES, WISH_THEMES, type PublicReply, type PublicWish, type WishCategory, type WishSort, type WishTheme } from "../shared/wishes";
 import {
+  HINT_UNLOCKS,
+  SOCIAL_PLATFORMS,
+  WISH_CATEGORIES,
+  WISH_THEMES,
+  type HintUnlock,
+  type PrivateReply,
+  type PublicReply,
+  type PublicWish,
+  type SocialPlatform,
+  type TrendName,
+  type VipCard,
+  type WishCategory,
+  type WishSort,
+  type WishTheme,
+} from "../shared/wishes";
+import {
+  answerQuiz,
+  checkCoupon,
   createReply,
   createWish,
   deleteReply,
   deleteWish,
+  deleteWishByToken,
   fetchConfig,
+  fetchPrivateInbox,
   fetchRandomWish,
   fetchReplies,
+  fetchTrend,
   fetchWish,
   fetchWishes,
+  hideReply,
   likeWish,
+  redeemCoupon,
+  reportReply,
+  reportWish,
+  sendPrivateReply,
+  sendSupport,
+  unlockHint,
   type ConfigResponse,
 } from "./api";
-import { categoryLabel, t, themeLabel, type Lang } from "./i18n";
+import { categoryLabel, platformLabel, t, themeLabel, type Lang } from "./i18n";
 import { downloadWishCard } from "./share-card";
 
 const TOKENS_KEY = "saha_wish_tokens";
@@ -21,13 +48,25 @@ const LIKED_KEY = "saha_liked_wishes";
 const SAVED_KEY = "saha_saved_wishes";
 const LANG_KEY = "saha_lang";
 const THEME_KEY = "saha_theme";
+const DRAFT_KEY = "saha_draft";
+const BLOCKED_KEY = "saha_blocked";
+const ARCHIVE_KEY = "saha_archive";
+const CODES_KEY = "saha_reply_codes";
+const VISITED_KEY = "saha_visited";
+
+type View = "home" | "name" | "write" | "mine" | "trend" | "about" | "terms" | "privacy" | "contact" | "missing";
 
 const app = document.querySelector<HTMLDivElement>("#app")!;
 
 const state = {
   lang: (localStorage.getItem(LANG_KEY) === "en" ? "en" : "ar") as Lang,
-  theme: localStorage.getItem(THEME_KEY) === "light" ? "light" : "dark",
+  theme: localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light",
+  view: "home" as View,
   query: "",
+  nameQuery: "",
+  handleQuery: "",
+  platform: "x" as SocialPlatform,
+  searchMode: "name" as "name" | "handle",
   category: "",
   sort: "newest" as WishSort | "saved",
   composeAnonymous: true,
@@ -35,6 +74,19 @@ const state = {
   composeTheme: "emerald" as WishTheme,
   composeText: "",
   composeName: "",
+  composeRecipient: "",
+  composeHandle: "",
+  composePlatform: "" as SocialPlatform | "",
+  withReplyCode: false,
+  hintOpen: false,
+  hintHandle: "",
+  hintName: "",
+  hintPhone: "",
+  hintUnlock: "now" as HintUnlock,
+  quizOpen: false,
+  quizQuestion: "",
+  quizAnswer: "",
+  preview: false,
   searchFocused: false,
   wishes: [] as PublicWish[],
   total: 0,
@@ -46,6 +98,21 @@ const state = {
   config: null as ConfigResponse | null,
   openReplies: new Set<string>(),
   replies: new Map<string, PublicReply[]>(),
+  mineTab: "published" as "published" | "drafts" | "archive" | "blocked" | "codes",
+  trend: [] as TrendName[],
+  vip: [] as VipCard[],
+  coupon: "",
+  couponOk: false,
+  vipName: "",
+  vipHandle: "",
+  vipMessage: "",
+  supportKind: "inquiry",
+  supportText: "",
+  tokenPaste: "",
+  privateCode: "",
+  privateText: "",
+  ageOk: false,
+  inbox: [] as PrivateReply[],
 };
 
 function readMap(key: string): Record<string, string> {
@@ -56,11 +123,9 @@ function readMap(key: string): Record<string, string> {
     return {};
   }
 }
-
 function writeMap(key: string, value: Record<string, string>): void {
   localStorage.setItem(key, JSON.stringify(value));
 }
-
 function readSet(key: string): Set<string> {
   try {
     const parsed = JSON.parse(localStorage.getItem(key) || "[]") as unknown;
@@ -69,18 +134,15 @@ function readSet(key: string): Set<string> {
     return new Set();
   }
 }
-
 function writeSet(key: string, value: Set<string>): void {
   localStorage.setItem(key, JSON.stringify([...value]));
 }
-
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
   if (className) node.className = className;
   if (text != null) node.textContent = text;
   return node;
 }
-
 function toast(message: string): void {
   let node = document.querySelector<HTMLDivElement>(".toast");
   if (!node) {
@@ -91,13 +153,14 @@ function toast(message: string): void {
   node.classList.add("show");
   window.setTimeout(() => node?.classList.remove("show"), 2200);
 }
-
 function authorLabel(wish: { isAnonymous: boolean; authorName: string | null }): string {
   const copy = t(state.lang);
   if (wish.isAnonymous) return copy.anonymousAuthor;
   return wish.authorName || copy.guestAuthor;
 }
-
+function authorKey(wish: PublicWish): string {
+  return wish.isAnonymous ? `anon:${wish.id}` : `name:${wish.authorName || "guest"}`;
+}
 function relativeTime(createdAt: number): string {
   const copy = t(state.lang);
   const delta = Math.max(0, Date.now() - createdAt);
@@ -108,23 +171,58 @@ function relativeTime(createdAt: number): string {
   if (hours < 24) return `${hours}${copy.hours}`;
   return `${Math.floor(hours / 24)}${copy.days}`;
 }
-
 function compactUi(): boolean {
   return window.matchMedia("(max-width: 640px)").matches;
 }
-
 function applyChrome(): void {
   document.documentElement.lang = state.lang;
   document.documentElement.dir = state.lang === "ar" ? "rtl" : "ltr";
   document.documentElement.dataset.theme = state.theme;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", state.theme === "dark" ? "#0b1413" : "#f6f8f7");
 }
-
 function errorMessage(error: unknown): string {
   const copy = t(state.lang);
   const code = error && typeof error === "object" && "code" in error ? String((error as { code?: string }).code) : "";
   if (code === "rate_limited") return copy.rateLimited;
   if (code === "bad_text") return copy.tooShort;
+  if (code === "hint_locked") return copy.hintLocked;
   return copy.error;
+}
+function go(path: string): void {
+  history.pushState({}, "", path);
+  void route();
+}
+function saveDraft(): void {
+  localStorage.setItem(
+    DRAFT_KEY,
+    JSON.stringify({
+      text: state.composeText,
+      recipient: state.composeRecipient,
+      name: state.composeName,
+      anonymous: state.composeAnonymous,
+      category: state.composeCategory,
+      theme: state.composeTheme,
+      handle: state.composeHandle,
+      platform: state.composePlatform,
+    }),
+  );
+}
+function loadDraft(): void {
+  try {
+    const draft = JSON.parse(localStorage.getItem(DRAFT_KEY) || "null") as Record<string, unknown> | null;
+    if (!draft) return;
+    state.composeText = typeof draft.text === "string" ? draft.text : "";
+    state.composeRecipient = typeof draft.recipient === "string" ? draft.recipient : "";
+    state.composeName = typeof draft.name === "string" ? draft.name : "";
+    state.composeAnonymous = draft.anonymous !== false;
+    if (typeof draft.category === "string") state.composeCategory = draft.category as WishCategory;
+    if (typeof draft.theme === "string") state.composeTheme = draft.theme as WishTheme;
+    state.composeHandle = typeof draft.handle === "string" ? draft.handle : "";
+    state.composePlatform = typeof draft.platform === "string" ? (draft.platform as SocialPlatform | "") : "";
+  } catch {
+    /* ignore broken drafts */
+  }
 }
 
 async function loadWall(reset = true): Promise<void> {
@@ -135,11 +233,11 @@ async function loadWall(reset = true): Promise<void> {
     if (state.sort === "saved") {
       const ids = [...readSet(SAVED_KEY)];
       const wishes = (await Promise.all(ids.map((id) => fetchWish(id).catch(() => null)))).filter((wish): wish is PublicWish => Boolean(wish));
-      const q = state.query.trim();
+      const q = state.query.trim().toLowerCase();
       state.wishes = wishes.filter((wish) => {
-        const hay = `${wish.text} ${wish.authorName ?? ""} ${wish.category}`.toLowerCase();
+        const hay = `${wish.text} ${wish.authorName ?? ""} ${wish.recipientName} ${wish.recipientHandle} ${wish.category}`.toLowerCase();
         const categoryOk = !state.category || wish.category === state.category;
-        return categoryOk && (!q || hay.includes(q.toLowerCase()));
+        return categoryOk && (!q || hay.includes(q));
       });
       const stats = await fetchWishes({ limit: 1 });
       state.total = stats.total;
@@ -148,13 +246,18 @@ async function loadWall(reset = true): Promise<void> {
       state.filteredTotal = state.wishes.length;
     } else {
       const data = await fetchWishes({
-        q: state.query,
+        q: state.view === "name" ? "" : state.query,
+        name: state.view === "name" && state.searchMode === "name" ? state.nameQuery : "",
+        handle: state.view === "name" && state.searchMode === "handle" ? state.handleQuery : "",
+        platform: state.view === "name" && state.searchMode === "handle" ? state.platform : "",
         category: state.category,
-        sort: state.sort,
+        sort: state.sort === "popular" ? "popular" : "newest",
         limit: 30,
         offset: state.offset,
       });
-      state.wishes = reset ? data.wishes : [...state.wishes, ...data.wishes];
+      const blocked = readSet(BLOCKED_KEY);
+      const visible = data.wishes.filter((wish) => !blocked.has(authorKey(wish)));
+      state.wishes = reset ? visible : [...state.wishes, ...visible];
       state.total = data.total;
       state.filteredTotal = data.filteredTotal;
       state.totalLikes = data.totalLikes;
@@ -173,21 +276,45 @@ function render(): void {
   const copy = t(state.lang);
   app.replaceChildren();
   const shell = el("div", "shell");
-  shell.append(renderTopbar(), renderHero(), renderCompose(), renderToolbar(), renderWall(), renderFooter());
-  app.append(shell, renderSupportModal(), renderSpotlight());
-  document.title = copy.brand;
+  shell.append(renderTopbar());
+  if (state.view === "home") shell.append(renderHero(), renderCompose(), renderToolbar(), renderWall());
+  else if (state.view === "name") shell.append(renderNamePage());
+  else if (state.view === "write") shell.append(renderCompose(true));
+  else if (state.view === "mine") shell.append(renderMine());
+  else if (state.view === "trend") shell.append(renderTrend());
+  else if (state.view === "about") shell.append(renderDoc(copy.about, copy.aboutBody));
+  else if (state.view === "terms") shell.append(renderDoc(copy.terms, copy.termsBody));
+  else if (state.view === "privacy") shell.append(renderDoc(copy.privacy, copy.privacyBody));
+  else if (state.view === "contact") shell.append(renderContact());
+  else shell.append(renderDoc(copy.missing, copy.backHome));
+  shell.append(renderFooter());
+  app.append(shell, renderSupportModal(), renderSpotlight(), renderShareModal(), renderVipModal(), renderCodesModal(), renderRemember());
+  document.title = copy.pageTitle;
 }
 
 function renderTopbar(): HTMLElement {
   const copy = t(state.lang);
   const bar = el("header", "topbar");
-  const brand = el("div", "brand");
+  const brand = el("button", "brand");
+  brand.type = "button";
   brand.append(el("div", "brand-mark", "✉"), el("span", "", copy.brand));
+  brand.addEventListener("click", () => go("/"));
+  const nav = el("div", "nav-links");
+  for (const [label, path] of [
+    [copy.mine, "/mine"],
+    [copy.trend, "/trend"],
+  ] as const) {
+    const btn = el("button", "ghost", label);
+    btn.type = "button";
+    btn.addEventListener("click", () => go(path));
+    nav.append(btn);
+  }
+  const vipBtn = el("button", "ghost", copy.vip);
+  vipBtn.type = "button";
+  vipBtn.addEventListener("click", () => document.getElementById("vip-modal")?.classList.add("open"));
   const actions = el("div", "top-actions");
   const langBtn = el("button", "ghost lang-btn", copy.language);
   langBtn.type = "button";
-  langBtn.setAttribute("aria-label", state.lang === "ar" ? "English" : "العربية");
-  langBtn.title = langBtn.getAttribute("aria-label") ?? "";
   langBtn.addEventListener("click", () => {
     state.lang = state.lang === "ar" ? "en" : "ar";
     localStorage.setItem(LANG_KEY, state.lang);
@@ -195,61 +322,194 @@ function renderTopbar(): HTMLElement {
   });
   const themeBtn = el("button", "ghost", compactUi() ? (state.theme === "dark" ? copy.themeDarkShort : copy.themeLightShort) : state.theme === "dark" ? copy.themeDark : copy.themeLight);
   themeBtn.type = "button";
-  themeBtn.setAttribute("aria-label", state.theme === "dark" ? copy.themeDark : copy.themeLight);
-  themeBtn.title = state.theme === "dark" ? copy.themeDark : copy.themeLight;
   themeBtn.addEventListener("click", () => {
     state.theme = state.theme === "dark" ? "light" : "dark";
     localStorage.setItem(THEME_KEY, state.theme);
     render();
   });
+  const shareBtn = el("button", "ghost", copy.shareSite);
+  shareBtn.type = "button";
+  shareBtn.addEventListener("click", () => document.getElementById("share-modal")?.classList.add("open"));
   const supportBtn = el("button", "ghost", compactUi() ? copy.supportShort : copy.support);
   supportBtn.type = "button";
-  supportBtn.setAttribute("aria-label", copy.support);
-  supportBtn.title = copy.support;
   supportBtn.addEventListener("click", () => document.getElementById("support-modal")?.classList.add("open"));
-  actions.append(langBtn, themeBtn, supportBtn);
+  actions.append(nav, vipBtn, langBtn, themeBtn, shareBtn, supportBtn);
   bar.append(brand, actions);
   return bar;
 }
 
+function heroArt(): SVGSVGElement {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 520 340");
+  svg.setAttribute("aria-hidden", "true");
+  svg.innerHTML = `
+    <defs>
+      <linearGradient id="sky" x1="0" x2="0" y1="0" y2="1">
+        <stop offset="0" stop-color="#d7ece6"/>
+        <stop offset="1" stop-color="#f4f7f6"/>
+      </linearGradient>
+      <linearGradient id="env" x1="0" x2="1" y1="0" y2="1">
+        <stop offset="0" stop-color="#ffffff"/>
+        <stop offset="1" stop-color="#e7f1ed"/>
+      </linearGradient>
+    </defs>
+    <rect x="36" y="28" width="448" height="250" rx="18" fill="url(#sky)"/>
+    <circle cx="392" cy="86" r="34" fill="#e5be67"/>
+    <path d="M36 210 C120 150 190 188 250 168 C330 140 390 190 484 150 L484 278 L36 278 Z" fill="#0f5c4d" opacity=".18"/>
+    <path d="M36 236 C140 196 210 230 290 210 C360 194 420 226 484 204 L484 278 L36 278 Z" fill="#136f5c" opacity=".28"/>
+    <g transform="translate(118 118) rotate(-8)">
+      <rect width="250" height="150" rx="10" fill="url(#env)" stroke="#c69a47" stroke-width="2"/>
+      <path d="M8 12 L125 86 L242 12" fill="none" stroke="#0f5c4d" stroke-width="3"/>
+      <circle cx="125" cy="92" r="16" fill="#0f5c4d"/>
+      <circle cx="125" cy="92" r="7" fill="#c69a47"/>
+    </g>
+  `;
+  return svg;
+}
+
 function renderHero(): HTMLElement {
   const copy = t(state.lang);
-  const hero = el("section", "hero");
-  hero.append(el("p", "kicker", copy.spotlight), el("h1", "", copy.brand), el("p", "", copy.tagline));
+  const wrap = el("section");
+  const hero = el("div", "hero");
+  const copyCol = el("div");
+  copyCol.append(el("p", "kicker", copy.homeKicker), (() => {
+    const h1 = el("h1");
+    h1.append(document.createTextNode(copy.brand + " "), el("em", "", state.lang === "ar" ? "رسائل وأمنيات" : "Letters & Wishes"));
+    return h1;
+  })(), el("p", "", copy.tagline));
+  const search = renderSearchCard();
+  copyCol.append(search);
+  const remember = el("div", "remember");
+  remember.append(el("strong", "", copy.rememberTitle), el("div", "", copy.rememberBody));
+  copyCol.append(remember);
+  const actions = el("div", "hero-actions");
+  const write = el("button", "solid", copy.writeToSomeone);
+  write.type = "button";
+  write.addEventListener("click", () => go("/write"));
+  const codes = el("button", "outline", copy.codes);
+  codes.type = "button";
+  codes.addEventListener("click", () => document.getElementById("codes-modal")?.classList.add("open"));
+  const randomBtn = el("button", "ghost", copy.random);
+  randomBtn.type = "button";
+  randomBtn.addEventListener("click", () => void openRandom());
+  actions.append(write, codes, randomBtn);
+  copyCol.append(actions);
+  const art = el("div", "hero-art");
+  const artBtn = el("button");
+  artBtn.type = "button";
+  artBtn.setAttribute("aria-label", copy.writeToSomeone);
+  artBtn.append(heroArt());
+  artBtn.addEventListener("click", () => go("/write"));
+  art.append(artBtn);
+  hero.append(copyCol, art);
   const stats = el("div", "stats");
-  const items: Array<[number, string]> = [
+  for (const [value, label] of [
     [state.total, compactUi() ? copy.totalLabelShort : copy.totalLabel],
     [state.todayCount, copy.todayLabel],
     [state.totalLikes, copy.likesLabel],
-  ];
-  for (const [value, label] of items) {
+  ] as Array<[number, string]>) {
     const card = el("div", "stat");
     card.append(el("b", "", String(value)), el("span", "", label));
     stats.append(card);
   }
-  const randomBtn = el("button", "solid random-btn", copy.random);
-  randomBtn.type = "button";
-  randomBtn.addEventListener("click", () => void openRandom());
-  const meta = el("div", "hero-meta");
-  meta.append(stats, randomBtn);
-  hero.append(meta);
-  return hero;
+  wrap.append(hero, stats);
+  return wrap;
 }
 
-function renderCompose(): HTMLElement {
+function renderSearchCard(): HTMLElement {
+  const copy = t(state.lang);
+  const card = el("div", "search-card");
+  const modes = el("div", "mode-switch");
+  const byName = el("button", state.searchMode === "name" ? "active" : "", copy.byName);
+  const byHandle = el("button", state.searchMode === "handle" ? "active" : "", copy.byHandle);
+  byName.type = byHandle.type = "button";
+  byName.addEventListener("click", () => {
+    state.searchMode = "name";
+    render();
+  });
+  byHandle.addEventListener("click", () => {
+    state.searchMode = "handle";
+    render();
+  });
+  modes.append(byName, el("span", "", "|"), byHandle);
+  card.append(modes);
+  if (state.searchMode === "handle") {
+    const platforms = el("div", "platforms");
+    for (const platform of SOCIAL_PLATFORMS) {
+      const pill = el("button", `pill${state.platform === platform ? " active" : ""}`, platformLabel(state.lang, platform));
+      pill.type = "button";
+      pill.addEventListener("click", () => {
+        state.platform = platform;
+        render();
+      });
+      platforms.append(pill);
+    }
+    card.append(platforms);
+  }
+  const row = el("form", "search-row");
+  const input = el("input");
+  input.type = "search";
+  input.placeholder = state.searchMode === "name" ? copy.searchName : copy.searchHandle;
+  input.value = state.searchMode === "name" ? state.nameQuery : state.handleQuery;
+  input.addEventListener("input", () => {
+    if (state.searchMode === "name") state.nameQuery = input.value;
+    else state.handleQuery = input.value;
+  });
+  const submit = el("button", "solid", copy.searchBtn);
+  submit.type = "submit";
+  row.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (state.searchMode === "name" && state.nameQuery.trim()) go(`/name?name=${encodeURIComponent(state.nameQuery.trim())}`);
+    if (state.searchMode === "handle" && state.handleQuery.trim()) {
+      go(`/name?handle=${encodeURIComponent(state.handleQuery.trim())}&platform=${state.platform}`);
+    }
+  });
+  row.append(input, submit);
+  card.append(row);
+  return card;
+}
+
+function renderCompose(standalone = false): HTMLElement {
   const copy = t(state.lang);
   const panel = el("section", "panel");
+  panel.id = "compose";
   panel.append(el("h2", "", copy.composeTitle), el("p", "hint", copy.composeHint));
+  const recipient = el("input");
+  recipient.type = "text";
+  recipient.maxLength = 50;
+  recipient.placeholder = copy.recipientPlaceholder;
+  recipient.value = state.composeRecipient;
+  recipient.addEventListener("input", () => {
+    state.composeRecipient = recipient.value;
+    saveDraft();
+  });
+  const handle = el("input");
+  handle.type = "text";
+  handle.maxLength = 31;
+  handle.placeholder = copy.handlePlaceholder;
+  handle.value = state.composeHandle;
+  handle.addEventListener("input", () => {
+    state.composeHandle = handle.value;
+    saveDraft();
+  });
+  const platform = el("select");
+  platform.append(new Option(copy.byHandle, ""));
+  for (const item of SOCIAL_PLATFORMS) platform.append(new Option(platformLabel(state.lang, item), item));
+  platform.value = state.composePlatform;
+  platform.addEventListener("change", () => {
+    state.composePlatform = platform.value as SocialPlatform | "";
+    saveDraft();
+  });
   const textarea = el("textarea");
-  textarea.maxLength = 500;
+  textarea.maxLength = 2000;
   textarea.placeholder = copy.placeholder;
   textarea.value = state.composeText;
-  const counter = el("div", "counter", `${state.composeText.trim().length} / 500 ${copy.chars}`);
+  const counter = el("div", "counter", `${state.composeText.trim().length} / 2000 ${copy.chars}`);
   textarea.addEventListener("input", () => {
     state.composeText = textarea.value;
-    counter.textContent = `${textarea.value.trim().length} / 500 ${copy.chars}`;
+    counter.textContent = `${textarea.value.trim().length} / 2000 ${copy.chars}`;
+    saveDraft();
   });
-
   const identity = el("div", "pills");
   const anon = el("button", `pill${state.composeAnonymous ? " active" : ""}`, copy.anonymous);
   const named = el("button", `pill${state.composeAnonymous ? "" : " active"}`, copy.named);
@@ -262,6 +522,7 @@ function renderCompose(): HTMLElement {
   nameInput.value = state.composeName;
   nameInput.addEventListener("input", () => {
     state.composeName = nameInput.value;
+    saveDraft();
   });
   nameField.append(nameInput);
   anon.addEventListener("click", () => {
@@ -273,7 +534,6 @@ function renderCompose(): HTMLElement {
     render();
   });
   identity.append(anon, named);
-
   const categories = el("div", "pills");
   for (const category of WISH_CATEGORIES) {
     const pill = el("button", `pill${state.composeCategory === category ? " active" : ""}`, categoryLabel(state.lang, category));
@@ -284,7 +544,6 @@ function renderCompose(): HTMLElement {
     });
     categories.append(pill);
   }
-
   const themes = el("div", "themes");
   for (const theme of WISH_THEMES) {
     const swatch = el("button", `swatch ${theme}${state.composeTheme === theme ? " active" : ""}`);
@@ -296,10 +555,52 @@ function renderCompose(): HTMLElement {
     });
     themes.append(swatch);
   }
-
-  const publish = el("button", "solid", copy.publish);
+  const extras = el("div", "pills");
+  const codeToggle = el("button", `pill${state.withReplyCode ? " active" : ""}`, copy.addReplyCode);
+  codeToggle.type = "button";
+  codeToggle.addEventListener("click", () => {
+    state.withReplyCode = !state.withReplyCode;
+    render();
+  });
+  const hintToggle = el("button", `pill${state.hintOpen ? " active" : ""}`, copy.addHint);
+  hintToggle.type = "button";
+  hintToggle.addEventListener("click", () => {
+    state.hintOpen = !state.hintOpen;
+    render();
+  });
+  const quizToggle = el("button", `pill${state.quizOpen ? " active" : ""}`, copy.forRecipient);
+  quizToggle.type = "button";
+  quizToggle.addEventListener("click", () => {
+    state.quizOpen = !state.quizOpen;
+    render();
+  });
+  extras.append(codeToggle, hintToggle, quizToggle);
+  const hintBox = el("div", `extra-box${state.hintOpen ? " show" : ""}`);
+  const hintHandle = field(copy.hintAccount, state.hintHandle, (value) => (state.hintHandle = value));
+  const hintName = field(copy.hintFullName, state.hintName, (value) => (state.hintName = value));
+  const hintPhone = field(copy.hintPhone, state.hintPhone, (value) => (state.hintPhone = value), "tel");
+  const unlocks = el("div", "pills");
+  for (const unlock of HINT_UNLOCKS) {
+    const label = unlock === "now" ? copy.hintNow : unlock === "day" ? copy.hintDay : copy.hintQuiz;
+    const pill = el("button", `pill${state.hintUnlock === unlock ? " active" : ""}`, label);
+    pill.type = "button";
+    pill.addEventListener("click", () => {
+      state.hintUnlock = unlock;
+      render();
+    });
+    unlocks.append(pill);
+  }
+  hintBox.append(el("p", "hint", copy.replyCodeHint), hintHandle, hintName, hintPhone, unlocks);
+  const quizBox = el("div", `extra-box${state.quizOpen ? " show" : ""}`);
+  quizBox.append(field(copy.quizQuestion, state.quizQuestion, (value) => (state.quizQuestion = value)), field(copy.quizAnswer, state.quizAnswer, (value) => (state.quizAnswer = value)));
+  const publish = el("button", "solid", state.preview ? copy.publish : copy.preview);
   publish.type = "button";
   publish.addEventListener("click", async () => {
+    if (!state.preview) {
+      state.preview = true;
+      render();
+      return;
+    }
     publish.disabled = true;
     publish.textContent = copy.publishing;
     try {
@@ -309,26 +610,62 @@ function renderCompose(): HTMLElement {
         isAnonymous: state.composeAnonymous,
         category: state.composeCategory,
         theme: state.composeTheme,
+        recipientName: recipient.value,
+        recipientHandle: handle.value,
+        recipientPlatform: state.composePlatform,
+        withReplyCode: state.withReplyCode,
+        hintHandle: state.hintOpen ? state.hintHandle : "",
+        hintName: state.hintOpen ? state.hintName : "",
+        hintPhone: state.hintOpen ? state.hintPhone : "",
+        hintUnlock: state.hintUnlock,
+        quizQuestion: state.quizOpen ? state.quizQuestion : "",
+        quizAnswer: state.quizOpen ? state.quizAnswer : "",
       });
       const tokens = readMap(TOKENS_KEY);
       tokens[created.wish.id] = created.deleteToken;
       writeMap(TOKENS_KEY, tokens);
+      if (created.wish.replyCode) {
+        const codes = readMap(CODES_KEY);
+        codes[created.wish.id] = created.wish.replyCode;
+        writeMap(CODES_KEY, codes);
+      }
       state.total = created.total;
       state.composeText = "";
       state.composeName = "";
+      state.composeRecipient = "";
+      state.composeHandle = "";
       state.composeAnonymous = true;
-      await loadWall(true);
+      state.preview = false;
+      state.withReplyCode = false;
+      state.hintOpen = false;
+      state.quizOpen = false;
+      localStorage.removeItem(DRAFT_KEY);
+      if (standalone) go("/");
+      else await loadWall(true);
     } catch (error) {
       toast(errorMessage(error));
       publish.disabled = false;
       publish.textContent = copy.publish;
     }
   });
-
   const actions = el("div", "spread compose-actions");
   actions.append(themes, counter);
-  panel.append(textarea, identity, nameField, categories, actions, publish);
+  panel.append(recipient, handle, platform, textarea, identity, nameField, categories, extras, hintBox, quizBox, actions);
+  if (state.preview) {
+    const preview = el("div", "preview-box", state.composeText);
+    panel.append(preview);
+  }
+  panel.append(publish);
   return panel;
+}
+
+function field(placeholder: string, value: string, onInput: (value: string) => void, type = "text"): HTMLInputElement {
+  const input = el("input");
+  input.type = type;
+  input.placeholder = placeholder;
+  input.value = value;
+  input.addEventListener("input", () => onInput(input.value));
+  return input;
 }
 
 function renderToolbar(): HTMLElement {
@@ -358,7 +695,6 @@ function renderToolbar(): HTMLElement {
       search.setSelectionRange(search.value.length, search.value.length);
     });
   }
-
   const categories = el("div", "pills");
   const all = el("button", `pill${state.category ? "" : " active"}`, copy.all);
   all.type = "button";
@@ -376,14 +712,12 @@ function renderToolbar(): HTMLElement {
     });
     categories.append(pill);
   }
-
   const sorts = el("div", "pills");
-  const sortItems: Array<[WishSort | "saved", string]> = [
+  for (const [sort, label] of [
     ["newest", copy.newest],
     ["popular", copy.popular],
     ["saved", copy.saved],
-  ];
-  for (const [sort, label] of sortItems) {
+  ] as Array<[WishSort | "saved", string]>) {
     const pill = el("button", `pill sort${state.sort === sort ? " active" : ""}`, label);
     pill.type = "button";
     pill.addEventListener("click", () => {
@@ -392,7 +726,6 @@ function renderToolbar(): HTMLElement {
     });
     sorts.append(pill);
   }
-
   toolbar.append(search, categories, sorts);
   return toolbar;
 }
@@ -432,9 +765,25 @@ function renderWishCard(wish: PublicWish): HTMLElement {
   meta.append(el("span", "badge", categoryLabel(state.lang, wish.category)));
   if (tokens[wish.id]) meta.append(el("span", "badge yours", copy.yours));
   meta.append(el("span", "", authorLabel(wish)), el("span", "", relativeTime(wish.createdAt)));
-  const text = el("p", "wish-text", wish.text);
+  if (wish.recipientName || wish.recipientHandle) {
+    const to = el("p", "recipient-line", `${copy.toLabel} ${wish.recipientName || `@${wish.recipientHandle}`}`);
+    card.append(meta, to);
+  } else {
+    card.append(meta);
+  }
+  card.append(el("p", "wish-text", wish.text));
+  if (wish.replyCode) {
+    const codeRow = el("div", "card-actions");
+    const copyCode = el("button", "ghost", `${wish.replyCode} · ${copy.copyCode}`);
+    copyCode.type = "button";
+    copyCode.addEventListener("click", async () => {
+      await navigator.clipboard.writeText(wish.replyCode || "");
+      toast(copy.copied);
+    });
+    codeRow.append(copyCode);
+    card.append(codeRow);
+  }
   const actions = el("div", "card-actions");
-
   const likeBtn = el("button", `ghost${liked.has(wish.id) ? " liked" : ""}`, `${copy.ameen} ❤️ ${wish.likes}`);
   likeBtn.type = "button";
   likeBtn.addEventListener("click", async () => {
@@ -450,21 +799,21 @@ function renderWishCard(wish: PublicWish): HTMLElement {
       toast(errorMessage(error));
     }
   });
-
-  const replyBtn = el("button", "ghost", `💬 ${wish.replyCount}`);
+  const replyBtn = el("button", "ghost", `${copy.replies} ${wish.replyCount}`);
   replyBtn.type = "button";
   replyBtn.addEventListener("click", () => void toggleReplies(wish.id));
-
   const saveBtn = el("button", "ghost", saved.has(wish.id) ? copy.savedOn : copy.save);
   saveBtn.type = "button";
   saveBtn.addEventListener("click", () => {
     if (saved.has(wish.id)) saved.delete(wish.id);
     else saved.add(wish.id);
     writeSet(SAVED_KEY, saved);
+    const archive = readSet(ARCHIVE_KEY);
+    if (saved.has(wish.id)) archive.add(wish.id);
+    writeSet(ARCHIVE_KEY, archive);
     if (state.sort === "saved") void loadWall(true);
     else render();
   });
-
   const shareBtn = el("button", "ghost", copy.share);
   shareBtn.type = "button";
   shareBtn.addEventListener("click", async () => {
@@ -472,13 +821,41 @@ function renderWishCard(wish: PublicWish): HTMLElement {
     await navigator.clipboard.writeText(url);
     toast(copy.copied);
   });
-
   const imageBtn = el("button", "ghost", copy.saveImage);
   imageBtn.type = "button";
   imageBtn.addEventListener("click", () => void downloadWishCard(wish, state.lang, authorLabel(wish)));
-
-  actions.append(likeBtn, replyBtn, saveBtn, shareBtn, imageBtn);
-
+  const reportBtn = el("button", "ghost", copy.report);
+  reportBtn.type = "button";
+  reportBtn.addEventListener("click", async () => {
+    try {
+      await reportWish(wish.id, copy.report);
+      toast(copy.reportSent);
+    } catch (error) {
+      toast(errorMessage(error));
+    }
+  });
+  const blockBtn = el("button", "ghost", copy.block);
+  blockBtn.type = "button";
+  blockBtn.addEventListener("click", () => {
+    const blocked = readSet(BLOCKED_KEY);
+    blocked.add(authorKey(wish));
+    writeSet(BLOCKED_KEY, blocked);
+    toast(copy.blockedAuthor);
+    void loadWall(true);
+  });
+  actions.append(likeBtn, replyBtn, saveBtn, shareBtn, imageBtn, reportBtn, blockBtn);
+  if (wish.hasHint) {
+    const hintBtn = el("button", "outline", copy.openHint);
+    hintBtn.type = "button";
+    hintBtn.addEventListener("click", () => void promptHint(wish));
+    actions.append(hintBtn);
+  }
+  if (wish.quizQuestion) {
+    const quizBtn = el("button", "outline", copy.isForMe);
+    quizBtn.type = "button";
+    quizBtn.addEventListener("click", () => void promptQuiz(wish));
+    actions.append(quizBtn);
+  }
   if (tokens[wish.id]) {
     const del = el("button", "ghost", copy.delete);
     del.type = "button";
@@ -496,8 +873,7 @@ function renderWishCard(wish: PublicWish): HTMLElement {
     });
     actions.append(del);
   }
-
-  card.append(meta, text, actions, renderReplies(wish));
+  card.append(actions, renderReplies(wish));
   return card;
 }
 
@@ -507,12 +883,13 @@ function renderReplies(wish: PublicWish): HTMLElement {
   if (!state.openReplies.has(wish.id)) return box;
   const replies = state.replies.get(wish.id) ?? [];
   const replyTokens = readMap(REPLY_TOKENS_KEY);
+  const wishTokens = readMap(TOKENS_KEY);
   for (const reply of replies) {
     const item = el("div", "reply");
     const meta = el("div", "meta");
     meta.append(el("span", "", authorLabel(reply)), el("span", "", relativeTime(reply.createdAt)));
     if (replyTokens[reply.id]) {
-      const del = el("button", "ghost", copy.delete);
+      const del = el("button", "ghost", copy.deleteReply);
       del.type = "button";
       del.addEventListener("click", async () => {
         if (!window.confirm(copy.deleteReplyConfirm)) return;
@@ -529,13 +906,38 @@ function renderReplies(wish: PublicWish): HTMLElement {
       });
       meta.append(del);
     }
+    if (wishTokens[wish.id]) {
+      const hide = el("button", "ghost", copy.hideReply);
+      hide.type = "button";
+      hide.addEventListener("click", async () => {
+        try {
+          const result = await hideReply(wish.id, reply.id, wishTokens[wish.id]!);
+          wish.replyCount = result.replyCount;
+          state.replies.set(wish.id, await fetchReplies(wish.id));
+          render();
+        } catch (error) {
+          toast(errorMessage(error));
+        }
+      });
+      meta.append(hide);
+    }
+    const report = el("button", "ghost", copy.report);
+    report.type = "button";
+    report.addEventListener("click", async () => {
+      try {
+        await reportReply(wish.id, reply.id, copy.report);
+        toast(copy.reportSent);
+      } catch (error) {
+        toast(errorMessage(error));
+      }
+    });
+    meta.append(report);
     item.append(meta, el("p", "", reply.text));
     box.append(item);
   }
-
   const form = el("div", "reply-form");
   const textarea = el("textarea");
-  textarea.maxLength = 300;
+  textarea.maxLength = 500;
   textarea.placeholder = copy.replyPlaceholder;
   let anonymous = true;
   const identity = el("div", "pills");
@@ -599,6 +1001,264 @@ async function toggleReplies(wishId: string): Promise<void> {
   render();
 }
 
+async function promptHint(wish: PublicWish): Promise<void> {
+  const copy = t(state.lang);
+  const guess = window.prompt(copy.guessPlaceholder);
+  if (!guess) return;
+  try {
+    const result = await unlockHint(wish.id, guess);
+    if (!result.matched) {
+      toast(copy.notMatched);
+      return;
+    }
+    const revealed = result.revealed;
+    toast([copy.matched, revealed?.handle, revealed?.name, revealed?.phone].filter(Boolean).join(" · "));
+  } catch (error) {
+    toast(errorMessage(error));
+  }
+}
+
+async function promptQuiz(wish: PublicWish): Promise<void> {
+  const copy = t(state.lang);
+  const answer = window.prompt(wish.quizQuestion || copy.quizQuestion);
+  if (!answer) return;
+  try {
+    const result = await answerQuiz(wish.id, answer);
+    toast(result.matched ? copy.matched : copy.notMatched);
+  } catch (error) {
+    toast(errorMessage(error));
+  }
+}
+
+function renderNamePage(): HTMLElement {
+  const copy = t(state.lang);
+  const page = el("section", "page-card");
+  const title = state.searchMode === "handle" ? `@${state.handleQuery}` : state.nameQuery;
+  page.append(el("h1", "", `${copy.namePage} ${title}`), el("p", "hint", copy.nameDisclaimer));
+  const actions = el("div", "hero-actions");
+  const share = el("button", "ghost", copy.shareName);
+  share.type = "button";
+  share.addEventListener("click", async () => {
+    await navigator.clipboard.writeText(location.href);
+    toast(copy.copied);
+  });
+  const write = el("button", "solid", copy.newLetter);
+  write.type = "button";
+  write.addEventListener("click", () => {
+    state.composeRecipient = state.nameQuery;
+    state.composeHandle = state.handleQuery;
+    state.composePlatform = state.searchMode === "handle" ? state.platform : "";
+    go("/write");
+  });
+  actions.append(share, write);
+  page.append(actions, renderWall());
+  return page;
+}
+
+function renderMine(): HTMLElement {
+  const copy = t(state.lang);
+  const page = el("section", "page-card");
+  page.append(el("h1", "", copy.mine));
+  const tabs = el("div", "pills");
+  for (const [tab, label] of [
+    ["published", copy.published],
+    ["drafts", copy.drafts],
+    ["archive", copy.archive],
+    ["blocked", copy.blocked],
+    ["codes", copy.privateReplies],
+  ] as const) {
+    const pill = el("button", `pill${state.mineTab === tab ? " active" : ""}`, label);
+    pill.type = "button";
+    pill.addEventListener("click", () => {
+      state.mineTab = tab;
+      render();
+    });
+    tabs.append(pill);
+  }
+  page.append(tabs);
+  if (state.mineTab === "published") {
+    const ids = Object.keys(readMap(TOKENS_KEY));
+    if (!ids.length) page.append(el("p", "empty", copy.noMine));
+    const wall = el("div", "wall");
+    void Promise.all(ids.map((id) => fetchWish(id).catch(() => null))).then((wishes) => {
+      wall.replaceChildren();
+      for (const wish of wishes) if (wish) wall.append(renderWishCard(wish));
+    });
+    const tokenRow = el("div", "search-row");
+    const tokenInput = el("input");
+    tokenInput.placeholder = copy.tokenPlaceholder;
+    tokenInput.value = state.tokenPaste;
+    tokenInput.addEventListener("input", () => {
+      state.tokenPaste = tokenInput.value;
+    });
+    const del = el("button", "solid", copy.deleteByToken);
+    del.type = "button";
+    del.addEventListener("click", async () => {
+      try {
+        await deleteWishByToken(state.tokenPaste.trim());
+        state.tokenPaste = "";
+        toast(copy.delete);
+        render();
+      } catch (error) {
+        toast(errorMessage(error));
+      }
+    });
+    tokenRow.append(tokenInput, del);
+    page.append(tokenRow, wall);
+  } else if (state.mineTab === "drafts") {
+    const draft = localStorage.getItem(DRAFT_KEY);
+    if (!draft) page.append(el("p", "empty", copy.noDrafts));
+    else {
+      const open = el("button", "solid", copy.composeTitle);
+      open.type = "button";
+      open.addEventListener("click", () => go("/write"));
+      const clear = el("button", "ghost", copy.delete);
+      clear.type = "button";
+      clear.addEventListener("click", () => {
+        localStorage.removeItem(DRAFT_KEY);
+        render();
+      });
+      page.append(el("p", "hint", copy.saveDraft), open, clear);
+    }
+  } else if (state.mineTab === "archive") {
+    const ids = [...readSet(ARCHIVE_KEY)];
+    if (!ids.length) page.append(el("p", "empty", copy.noArchive));
+    const wall = el("div", "wall");
+    void Promise.all(ids.map((id) => fetchWish(id).catch(() => null))).then((wishes) => {
+      wall.replaceChildren();
+      for (const wish of wishes) if (wish) wall.append(renderWishCard(wish));
+    });
+    page.append(wall);
+  } else if (state.mineTab === "blocked") {
+    const blocked = [...readSet(BLOCKED_KEY)];
+    if (!blocked.length) page.append(el("p", "empty", copy.noBlocked));
+    for (const key of blocked) {
+      const row = el("div", "simple-item");
+      row.append(el("span", "", key));
+      const unblock = el("button", "ghost", copy.unblock);
+      unblock.type = "button";
+      unblock.addEventListener("click", () => {
+        const set = readSet(BLOCKED_KEY);
+        set.delete(key);
+        writeSet(BLOCKED_KEY, set);
+        render();
+      });
+      row.append(unblock);
+      page.append(row);
+    }
+  } else {
+    const codes = readMap(CODES_KEY);
+    const list = el("div", "simple-list");
+    for (const code of Object.values(codes)) {
+      const row = el("div", "simple-item");
+      row.append(el("b", "", code));
+      const open = el("button", "ghost", copy.privateReplies);
+      open.type = "button";
+      open.addEventListener("click", async () => {
+        try {
+          state.inbox = await fetchPrivateInbox(code);
+          render();
+        } catch (error) {
+          toast(errorMessage(error));
+        }
+      });
+      row.append(open);
+      list.append(row);
+    }
+    page.append(list);
+    for (const reply of state.inbox) page.append(el("p", "preview-box", reply.text));
+  }
+  return page;
+}
+
+function renderTrend(): HTMLElement {
+  const copy = t(state.lang);
+  const page = el("section", "page-card");
+  page.append(el("h1", "", copy.trend), el("p", "hint", copy.trendHint));
+  if (state.vip.length) {
+    page.append(el("h2", "", copy.vipMembers));
+    const vipList = el("div", "vip-list");
+    for (const card of state.vip) {
+      const item = el("div", "vip-item");
+      item.append(el("b", "", card.name), el("span", "", card.handle ? `@${card.handle}` : card.message));
+      if (card.handle) {
+        const copyBtn = el("button", "ghost", copy.copyHandle);
+        copyBtn.type = "button";
+        copyBtn.addEventListener("click", async () => {
+          await navigator.clipboard.writeText(card.handle);
+          toast(copy.copied);
+        });
+        item.append(copyBtn);
+      }
+      vipList.append(item);
+    }
+    page.append(vipList);
+  }
+  const list = el("div", "trend-list");
+  if (!state.trend.length) list.append(el("p", "empty", copy.trendEmpty));
+  state.trend.forEach((item, index) => {
+    const row = el("a", "trend-item");
+    row.href = `/name?name=${encodeURIComponent(item.name)}`;
+    row.addEventListener("click", (event) => {
+      event.preventDefault();
+      go(row.href.replace(location.origin, ""));
+    });
+    const movement = item.movement === "up" ? copy.movementUp : item.movement === "down" ? copy.movementDown : item.movement === "new" ? copy.movementNew : copy.movementSame;
+    row.append(el("span", "rank", String(index + 1)), el("b", "", item.name), el("span", "", `${item.count} ${copy.messagesCount}`), el("span", "", movement));
+    list.append(row);
+  });
+  page.append(list);
+  return page;
+}
+
+function renderDoc(title: string, body: string): HTMLElement {
+  const page = el("section", "page-card");
+  page.append(el("h1", "", title), el("p", "hint", body));
+  const back = el("button", "ghost", t(state.lang).backHome);
+  back.type = "button";
+  back.addEventListener("click", () => go("/"));
+  page.append(back);
+  return page;
+}
+
+function renderContact(): HTMLElement {
+  const copy = t(state.lang);
+  const page = el("section", "page-card");
+  page.append(el("h1", "", copy.contact), el("p", "hint", copy.supportHint));
+  const select = el("select");
+  for (const [value, label] of [
+    ["inquiry", copy.inquiry],
+    ["idea", copy.idea],
+    ["note", copy.note],
+  ] as const) {
+    select.append(new Option(label, value));
+  }
+  select.value = state.supportKind;
+  select.addEventListener("change", () => {
+    state.supportKind = select.value;
+  });
+  const area = el("textarea");
+  area.placeholder = copy.placeholder;
+  area.value = state.supportText;
+  area.addEventListener("input", () => {
+    state.supportText = area.value;
+  });
+  const send = el("button", "solid", copy.sendSupport);
+  send.type = "button";
+  send.addEventListener("click", async () => {
+    try {
+      await sendSupport(state.supportKind, state.supportText);
+      state.supportText = "";
+      toast(copy.supportSent);
+      render();
+    } catch (error) {
+      toast(errorMessage(error));
+    }
+  });
+  page.append(select, area, send);
+  return page;
+}
+
 function renderFooter(): HTMLElement {
   const copy = t(state.lang);
   const footer = el("footer", "footer panel");
@@ -609,6 +1269,23 @@ function renderFooter(): HTMLElement {
   img.height = 64;
   const text = el("div");
   text.append(el("div", "credit", copy.credit));
+  const links = el("div", "foot-links");
+  for (const [label, path] of [
+    [copy.about, "/about"],
+    [copy.terms, "/terms"],
+    [copy.privacy, "/privacy"],
+    [copy.contact, "/contact"],
+    [copy.haveCoupon, "#coupon"],
+  ] as const) {
+    const btn = el("button", "ghost", label);
+    btn.type = "button";
+    btn.addEventListener("click", () => {
+      if (path === "#coupon") document.getElementById("vip-modal")?.classList.add("open");
+      else go(path);
+    });
+    links.append(btn);
+  }
+  text.append(links);
   const follow = el("a", "solid", copy.follow);
   follow.href = "https://x.com/plhkla?s=11";
   follow.target = "_blank";
@@ -617,11 +1294,20 @@ function renderFooter(): HTMLElement {
   return footer;
 }
 
+function overlay(id: string): { overlay: HTMLElement; card: HTMLElement } {
+  const node = el("div", "overlay");
+  node.id = id;
+  const card = el("div", "modal-card");
+  node.append(card);
+  node.addEventListener("click", (event) => {
+    if (event.target === node) node.classList.remove("open");
+  });
+  return { overlay: node, card };
+}
+
 function renderSupportModal(): HTMLElement {
   const copy = t(state.lang);
-  const overlay = el("div", "overlay");
-  overlay.id = "support-modal";
-  const card = el("div", "modal-card");
+  const { overlay: node, card } = overlay("support-modal");
   card.append(el("h3", "", copy.supportTitle), el("p", "hint", copy.supportHint));
   const list = el("div", "pay-list");
   const payments = state.config?.payments;
@@ -648,33 +1334,149 @@ function renderSupportModal(): HTMLElement {
   if (!any) card.append(el("p", "hint", copy.supportSoon));
   const close = el("button", "ghost", copy.close);
   close.type = "button";
-  close.addEventListener("click", () => overlay.classList.remove("open"));
-  overlay.addEventListener("click", (event) => {
-    if (event.target === overlay) overlay.classList.remove("open");
-  });
+  close.addEventListener("click", () => node.classList.remove("open"));
   const follow = el("a", "solid", copy.follow);
   follow.href = "https://x.com/plhkla?s=11";
   follow.target = "_blank";
   follow.rel = "noopener noreferrer";
   card.append(list, follow, close);
-  overlay.append(card);
-  return overlay;
+  return node;
 }
 
 function renderSpotlight(): HTMLElement {
-  const overlay = el("div", "overlay");
-  overlay.id = "spotlight-modal";
-  overlay.append(el("div", "modal-card"));
-  return overlay;
+  const { overlay: node } = overlay("spotlight-modal");
+  return node;
+}
+
+function renderShareModal(): HTMLElement {
+  const copy = t(state.lang);
+  const { overlay: node, card } = overlay("share-modal");
+  card.append(el("h3", "", copy.shareSite), el("p", "hint", location.origin));
+  const share = el("button", "solid", copy.shareSite);
+  share.type = "button";
+  share.addEventListener("click", async () => {
+    if (navigator.share) await navigator.share({ title: copy.brand, url: location.origin });
+    else {
+      await navigator.clipboard.writeText(location.origin);
+      toast(copy.copied);
+    }
+  });
+  const copyBtn = el("button", "ghost", copy.share);
+  copyBtn.type = "button";
+  copyBtn.addEventListener("click", async () => {
+    await navigator.clipboard.writeText(location.origin);
+    toast(copy.copied);
+  });
+  card.append(share, copyBtn);
+  return node;
+}
+
+function renderVipModal(): HTMLElement {
+  const copy = t(state.lang);
+  const { overlay: node, card } = overlay("vip-modal");
+  card.append(el("h3", "", copy.vip), el("p", "hint", copy.vipEmpty));
+  const subscribe = el("button", "solid", copy.subscribeVip);
+  subscribe.type = "button";
+  subscribe.addEventListener("click", () => {
+    node.classList.remove("open");
+    document.getElementById("support-modal")?.classList.add("open");
+  });
+  const coupon = field(copy.couponPlaceholder, state.coupon, (value) => (state.coupon = value));
+  const check = el("button", "outline", copy.checkCoupon);
+  check.type = "button";
+  check.addEventListener("click", async () => {
+    try {
+      const result = await checkCoupon(state.coupon);
+      state.couponOk = result.valid;
+      toast(result.valid ? copy.couponValid : copy.couponInvalid);
+      render();
+      document.getElementById("vip-modal")?.classList.add("open");
+    } catch (error) {
+      toast(errorMessage(error));
+    }
+  });
+  card.append(subscribe, coupon, check);
+  if (state.couponOk) {
+    card.append(
+      field(copy.namePlaceholder, state.vipName, (value) => (state.vipName = value)),
+      field(copy.handlePlaceholder, state.vipHandle, (value) => (state.vipHandle = value)),
+      field(copy.vipMessage, state.vipMessage, (value) => (state.vipMessage = value)),
+    );
+    const redeem = el("button", "solid", copy.redeemVip);
+    redeem.type = "button";
+    redeem.addEventListener("click", async () => {
+      try {
+        await redeemCoupon({ code: state.coupon, name: state.vipName, handle: state.vipHandle, platform: state.platform, message: state.vipMessage });
+        state.couponOk = false;
+        toast(copy.redeemVip);
+        node.classList.remove("open");
+      } catch (error) {
+        toast(errorMessage(error));
+      }
+    });
+    card.append(redeem);
+  }
+  return node;
+}
+
+function renderCodesModal(): HTMLElement {
+  const copy = t(state.lang);
+  const { overlay: node, card } = overlay("codes-modal");
+  card.append(el("h3", "", copy.codes), el("p", "hint", copy.replyCodeHint));
+  const code = field(copy.codePlaceholder, state.privateCode, (value) => (state.privateCode = value));
+  const text = el("textarea");
+  text.placeholder = copy.replyPlaceholder;
+  text.value = state.privateText;
+  text.addEventListener("input", () => {
+    state.privateText = text.value;
+  });
+  const age = el("label", "checkline");
+  const box = el("input");
+  box.type = "checkbox";
+  box.checked = state.ageOk;
+  box.addEventListener("change", () => {
+    state.ageOk = box.checked;
+  });
+  age.append(box, document.createTextNode(copy.ageConfirm));
+  const send = el("button", "solid", copy.sendPrivate);
+  send.type = "button";
+  send.addEventListener("click", async () => {
+    if (!state.ageOk) return;
+    try {
+      await sendPrivateReply(state.privateCode, state.privateText);
+      state.privateText = "";
+      toast(copy.sendPrivate);
+      node.classList.remove("open");
+    } catch (error) {
+      toast(errorMessage(error));
+    }
+  });
+  card.append(code, text, age, send);
+  return node;
+}
+
+function renderRemember(): HTMLElement {
+  const copy = t(state.lang);
+  const { overlay: node, card } = overlay("remember-modal");
+  if (!localStorage.getItem(VISITED_KEY)) node.classList.add("open");
+  card.append(el("h3", "", copy.rememberTitle), el("p", "hint", copy.rememberBody));
+  const close = el("button", "solid", copy.close);
+  close.type = "button";
+  close.addEventListener("click", () => {
+    localStorage.setItem(VISITED_KEY, "1");
+    node.classList.remove("open");
+  });
+  card.append(close);
+  return node;
 }
 
 async function openRandom(wish?: PublicWish, excludeId?: string): Promise<void> {
   const copy = t(state.lang);
   try {
     const current = wish ?? (await fetchRandomWish(excludeId));
-    const overlay = document.getElementById("spotlight-modal");
-    const card = overlay?.querySelector(".modal-card");
-    if (!overlay || !card) return;
+    const overlayNode = document.getElementById("spotlight-modal");
+    const card = overlayNode?.querySelector(".modal-card");
+    if (!overlayNode || !card) return;
     card.replaceChildren();
     card.append(el("p", "kicker", copy.spotlight), el("p", "wish-text", current.text), el("p", "hint", authorLabel(current)));
     const next = el("button", "solid", copy.nextWish);
@@ -682,27 +1484,62 @@ async function openRandom(wish?: PublicWish, excludeId?: string): Promise<void> 
     next.addEventListener("click", () => void openRandom(undefined, current.id));
     const close = el("button", "ghost", copy.close);
     close.type = "button";
-    close.addEventListener("click", () => overlay.classList.remove("open"));
+    close.addEventListener("click", () => overlayNode.classList.remove("open"));
     const actions = el("div", "card-actions");
     actions.append(next, close);
     card.append(actions);
-    overlay.classList.add("open");
-    overlay.addEventListener("click", (event) => {
-      if (event.target === overlay) overlay.classList.remove("open");
-    });
+    overlayNode.classList.add("open");
   } catch (error) {
     toast(errorMessage(error));
   }
 }
 
+async function route(): Promise<void> {
+  const url = new URL(location.href);
+  const path = url.pathname;
+  if (path === "/" || path === "") state.view = "home";
+  else if (path === "/name" || path.startsWith("/name/")) {
+    state.view = "name";
+    state.nameQuery = url.searchParams.get("name") || decodeURIComponent(path.replace("/name/", "")) || state.nameQuery;
+    state.handleQuery = url.searchParams.get("handle") || state.handleQuery;
+    const platform = url.searchParams.get("platform");
+    if (platform && (SOCIAL_PLATFORMS as readonly string[]).includes(platform)) state.platform = platform as SocialPlatform;
+    state.searchMode = state.handleQuery ? "handle" : "name";
+  } else if (path === "/write") state.view = "write";
+  else if (path === "/mine" || path === "/drafts" || path === "/archive") {
+    state.view = "mine";
+    if (path === "/drafts" || url.searchParams.get("tab") === "drafts") state.mineTab = "drafts";
+    if (path === "/archive") state.mineTab = "archive";
+  } else if (path === "/trend") state.view = "trend";
+  else if (path === "/about") state.view = "about";
+  else if (path === "/terms") state.view = "terms";
+  else if (path === "/privacy") state.view = "privacy";
+  else if (path === "/contact") state.view = "contact";
+  else state.view = "missing";
+
+  if (state.view === "home" || state.view === "name") await loadWall(true);
+  else if (state.view === "trend") {
+    try {
+      const data = await fetchTrend();
+      state.trend = data.names;
+      state.vip = data.vip;
+    } catch (error) {
+      toast(errorMessage(error));
+    }
+    render();
+  } else render();
+}
+
 async function boot(): Promise<void> {
   applyChrome();
+  loadDraft();
   try {
     state.config = await fetchConfig();
   } catch {
     state.config = null;
   }
-  await loadWall(true);
+  window.addEventListener("popstate", () => void route());
+  await route();
   const wishId = new URLSearchParams(location.search).get("wish");
   if (wishId) {
     try {
