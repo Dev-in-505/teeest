@@ -1,0 +1,31 @@
+{
+  "name": "saha-arcade",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "ساحة — Arabic-first multiplayer party games on Cloudflare Workers",
+  "scripts": {
+    "dev": "npm run build:client && wrangler dev --local --ip 127.0.0.1 --port 8787",
+    "dev:client": "vite",
+    "build:client": "vite build",
+    "build": "npm run typecheck && npm run build:client",
+    "typecheck": "tsc -p tsconfig.client.json --noEmit && tsc -p tsconfig.worker.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "vitest run --config vitest.unit.config.ts && vitest run --config vitest.worker.config.ts",
+    "test:unit": "vitest run --config vitest.unit.config.ts",
+    "test:worker": "vitest run --config vitest.worker.config.ts",
+    "deploy": "npm run build && wrangler deploy",
+    "preview": "npm run build && wrangler dev --local --ip 127.0.0.1 --port 8787",
+    "cf-typegen": "wrangler types"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.13.0",
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.176.0"
+  }
+}
