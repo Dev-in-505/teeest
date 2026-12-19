@@ -3,7 +3,8 @@ export const WISH_WALL_NAME = "saha-wish-wall";
 export const WISH_CATEGORIES = ["wish", "message", "prayer", "advice", "thought"] as const;
 export type WishCategory = (typeof WISH_CATEGORIES)[number];
 
-export const WISH_THEMES = ["emerald", "gold", "rose", "sky", "violet"] as const;
+export const WISH_THEMES = ["emerald", "gold", "rose", "sky", "violet", "royal", "pearl"] as const;
+export const VIP_THEMES = ["royal", "pearl"] as const;
 export type WishTheme = (typeof WISH_THEMES)[number];
 
 export const WISH_SORTS = ["newest", "popular"] as const;
@@ -73,6 +74,11 @@ export interface PublicWish {
   hintAvailableAt: number | null;
   quizQuestion: string | null;
   hidden: boolean;
+  isPinned: boolean;
+  pinnedUntil: number | null;
+  isRoyal: boolean;
+  sealStyle: string | null;
+  vipBadge: boolean;
 }
 
 export interface PublicReply {
@@ -116,6 +122,11 @@ export interface WishListResult {
   totalLikes: number;
   todayCount: number;
   wishes: PublicWish[];
+  suggestions: string[];
+}
+
+export function isVipTheme(value: unknown): boolean {
+  return value === "royal" || value === "pearl";
 }
 
 const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;

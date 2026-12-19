@@ -56,6 +56,9 @@ describe("security headers and config", () => {
     expect(body.payments).toHaveProperty("stripe");
     expect(body.developer.x).toContain("x.com/plhkla");
     expect(JSON.stringify(body)).not.toContain("SESSION_SECRET");
+    expect(JSON.stringify(body)).not.toContain("ADMIN_SECRET");
+    expect(JSON.stringify(body)).not.toContain("STORE_WEBHOOK_SECRET");
+    expect(body).toHaveProperty("store");
   });
 });
 
@@ -229,5 +232,186 @@ describe("wishes wall", () => {
     expect(badDelete.status).toBe(403);
     const goodDelete = await del(`/api/wishes/${created.wish.id}/replies/${replyBody.reply.id}`, replyBody.deleteToken);
     expect(goodDelete.status).toBe(200);
+  });
+});
+
+const ADMIN = "test-admin-secret-maktoub";
+const WEBHOOK = "test-webhook-secret-maktoub";
+
+async function admin(path: string, init: RequestInit = {}) {
+  return exports.default.fetch(`https://saha.test${path}`, {
+    ...init,
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${ADMIN}`,
+      "cf-connecting-ip": ip(),
+      ...(init.headers || {}),
+    },
+  });
+}
+
+async function hmacHex(secret: string, value: string): Promise<string> {
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const signature = await crypto.subtle.sign("HMAC", key, encoder.encode(value));
+  return [...new Uint8Array(signature)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+describe("store codes, RMZ webhook, and smart wall", () => {
+  it("rejects admin generation without auth and validates batch input", async () => {
+    const denied = await post("/api/admin/codes", { perk: "pin", count: 2 });
+    expect(denied.status).toBe(401);
+    const bad = await admin("/api/admin/codes", { method: "POST", body: JSON.stringify({ perk: "pin", count: 0 }) });
+    expect(bad.status).toBe(400);
+    const tooMany = await admin("/api/admin/codes", { method: "POST", body: JSON.stringify({ perk: "gold", count: 2 }) });
+    expect(tooMany.status).toBe(400);
+  });
+
+  it("batch-generates codes, redeems pin and royal perks, and rejects reuse", async () => {
+    const generated = await admin("/api/admin/codes", { method: "POST", body: JSON.stringify({ perk: "pin", count: 2, maxUses: 1 }) });
+    expect(generated.status).toBe(200);
+    const pinBody = (await generated.json()) as { codes: string[]; perk: string };
+    expect(pinBody.codes).toHaveLength(2);
+    expect(pinBody.codes[0]).toMatch(/^MKT-PIN-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+
+    const created = (await (await post("/api/wishes", { text: `رسالة للتثبيت ${crypto.randomUUID()}`, category: "message" })).json()) as {
+      wish: { id: string };
+    };
+    const redeem = await post("/api/store/redeem", { code: pinBody.codes[0]!.toLowerCase(), wishId: created.wish.id });
+    expect(redeem.status).toBe(200);
+    const redeemBody = (await redeem.json()) as { ok: boolean; perk: string; wish: { isPinned: boolean } };
+    expect(redeemBody.ok).toBe(true);
+    expect(redeemBody.perk).toBe("pin");
+    expect(redeemBody.wish.isPinned).toBe(true);
+
+    const reused = await post("/api/store/redeem", { code: pinBody.codes[0], wishId: created.wish.id });
+    expect(reused.status).toBe(400);
+    const invalid = await post("/api/store/redeem", { code: "MKT-PIN-ZZZZ-ZZZZ", wishId: created.wish.id });
+    expect(invalid.status).toBe(400);
+
+    const listed = (await (await get("/api/wishes?limit=10")).json()) as { wishes: Array<{ id: string; isPinned: boolean }> };
+    expect(listed.wishes[0]?.id).toBe(created.wish.id);
+    expect(listed.wishes[0]?.isPinned).toBe(true);
+
+    const royalGen = (await (await admin("/api/admin/codes", { method: "POST", body: JSON.stringify({ perk: "royal", count: 1 }) })).json()) as {
+      codes: string[];
+    };
+    const royalWish = (await (await post("/api/wishes", { text: `بطاقة ملكية ${crypto.randomUUID()}`, category: "wish" })).json()) as {
+      wish: { id: string };
+    };
+    const royal = await post("/api/store/redeem", { code: royalGen.codes[0], wishId: royalWish.wish.id });
+    expect(royal.status).toBe(200);
+    const royalBody = (await royal.json()) as { wish: { isRoyal: boolean } };
+    expect(royalBody.wish.isRoyal).toBe(true);
+  });
+
+  it("issues a VIP pass and rejects a second use of the same code", async () => {
+    const generated = (await (await admin("/api/admin/codes", { method: "POST", body: JSON.stringify({ perk: "vip", count: 1 }) })).json()) as {
+      codes: string[];
+    };
+    const redeem = await post("/api/store/redeem", { code: generated.codes[0] });
+    expect(redeem.status).toBe(200);
+    const body = (await redeem.json()) as { perk: string; vipToken: string };
+    expect(body.perk).toBe("vip");
+    expect(body.vipToken).toContain(".");
+    const reused = await post("/api/store/redeem", { code: generated.codes[0] });
+    expect(reused.status).toBe(400);
+  });
+
+  it("mints a webhook code once per RMZ request id and accepts HMAC signatures", async () => {
+    const payload = JSON.stringify({ perk: "seal" });
+    const signature = await hmacHex(WEBHOOK, payload);
+    const requestId = `rmz-${crypto.randomUUID()}`;
+    const first = await exports.default.fetch("https://saha.test/api/webhooks/rmz", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        signature,
+        "x-rmz-webhooks": "1.2",
+        "x-rmz-request-id": requestId,
+        "cf-connecting-ip": ip(),
+      },
+      body: payload,
+    });
+    expect(first.status).toBe(200);
+    const minted = (await first.json()) as { ok: boolean; code: string; perk: string; expiresAt: number | null };
+    expect(minted.ok).toBe(true);
+    expect(minted.perk).toBe("seal");
+    expect(minted.code).toMatch(/^MKT-SEAL-/);
+
+    const retry = await exports.default.fetch("https://saha.test/api/store/webhook", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        signature,
+        "x-rmz-request-id": requestId,
+        "cf-connecting-ip": ip(),
+      },
+      body: payload,
+    });
+    expect(retry.status).toBe(200);
+    const again = (await retry.json()) as { code: string; duplicate?: boolean };
+    expect(again.code).toBe(minted.code);
+    expect(again.duplicate).toBe(true);
+
+    const shared = await exports.default.fetch("https://saha.test/api/store/webhook", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-store-webhook-secret": WEBHOOK,
+        "cf-connecting-ip": ip(),
+      },
+      body: JSON.stringify({ perk: "vip" }),
+    });
+    expect(shared.status).toBe(200);
+
+    const badSig = await exports.default.fetch("https://saha.test/api/webhooks/rmz", {
+      method: "POST",
+      headers: { "content-type": "application/json", signature: "00".repeat(32), "cf-connecting-ip": ip() },
+      body: payload,
+    });
+    expect(badSig.status).toBe(401);
+  });
+
+  it("acknowledges RMZ inventory codes without minting extras and blocks duplicate posts", async () => {
+    const generated = (await (await admin("/api/admin/codes", { method: "POST", body: JSON.stringify({ perk: "pin", count: 1 }) })).json()) as {
+      codes: string[];
+    };
+    const order = {
+      event: "order.created",
+      data: {
+        id: 88001,
+        current_status: 4,
+        items: [
+          {
+            quantity: 1,
+            item: { name: "تثبيت الرسالة في الأعلى", type: "code" },
+            codes: [{ code: generated.codes[0], is_used: true }],
+          },
+        ],
+        status: { status: 4 },
+      },
+    };
+    const raw = JSON.stringify(order);
+    const signature = await hmacHex(WEBHOOK, raw);
+    const response = await exports.default.fetch("https://saha.test/api/webhooks/rmz", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        signature,
+        "x-rmz-request-id": "88001-a",
+        "cf-connecting-ip": ip(),
+      },
+      body: raw,
+    });
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { code: string };
+    expect(body.code).toBe(generated.codes[0]);
+
+    const text = `نص مكرر للحارس ${crypto.randomUUID()}`;
+    const first = await post("/api/wishes", { text, category: "thought" }, "dup-ip-1");
+    expect(first.status).toBe(200);
+    const second = await post("/api/wishes", { text, category: "thought" }, "dup-ip-1");
+    expect(second.status).toBe(409);
   });
 });

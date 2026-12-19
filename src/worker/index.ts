@@ -1,9 +1,11 @@
 import { publicPaymentUrl, publicStcPayInfo, type PaymentConfig } from "../shared/payments";
+import { storeLinksFromEnv } from "../shared/store";
 import { isWishId } from "../shared/wishes";
+import { hmacSha256Hex, secretsMatch } from "./crypto";
 import type { Env } from "./env";
 import { AccountHub, GameRoom, Matchmaker } from "./legacy";
 import { applySecurityHeaders, clientIp, isolateRateLimit } from "./security";
-import { readJsonBody } from "./validate";
+import { readJsonBody, readWebhookBody } from "./validate";
 import { WishWall, wallStub } from "./wish-wall";
 
 export { GameRoom, Matchmaker, AccountHub, WishWall };
@@ -44,6 +46,38 @@ function deleteTokenFrom(request: Request, body: Record<string, unknown>): strin
   return typeof body.deleteToken === "string" ? body.deleteToken.trim() : null;
 }
 
+function configuredSecret(value: string | undefined): string | null {
+  const secret = value?.trim() ?? "";
+  return secret ? secret : null;
+}
+
+function adminCredential(request: Request): string {
+  const header = request.headers.get("authorization");
+  if (header?.toLowerCase().startsWith("bearer ")) return header.slice(7).trim();
+  return request.headers.get("x-admin-secret")?.trim() ?? "";
+}
+
+async function requireAdmin(request: Request, env: Env): Promise<Response | null> {
+  const secret = configuredSecret(env.ADMIN_SECRET);
+  if (!secret) return json({ ok: false, error: "admin_unconfigured" }, 503);
+  const provided = adminCredential(request);
+  if (!provided || !(await secretsMatch(provided, secret))) return json({ ok: false, error: "unauthorized" }, 401);
+  return null;
+}
+
+async function verifyWebhook(request: Request, env: Env, raw: string): Promise<Response | null> {
+  const secret = configuredSecret(env.STORE_WEBHOOK_SECRET);
+  if (!secret) return json({ ok: false, error: "webhook_unconfigured" }, 503);
+  const shared = request.headers.get("x-store-webhook-secret")?.trim() ?? "";
+  if (shared && (await secretsMatch(shared, secret))) return null;
+  const signature = (request.headers.get("signature") || request.headers.get("x-store-signature") || "").trim().toLowerCase();
+  if (signature) {
+    const expected = await hmacSha256Hex(secret, raw);
+    if (await secretsMatch(signature, expected)) return null;
+  }
+  return json({ ok: false, error: "unauthorized" }, 401);
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     try {
@@ -67,6 +101,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
     return json({
       ok: true,
       payments: paymentConfig(env),
+      store: storeLinksFromEnv(env),
       developer: { nameAr: "ابو قحط", nameEn: "Abu Qaht", x: "https://x.com/plhkla?s=11" },
     });
   }
@@ -105,13 +140,19 @@ async function handle(request: Request, env: Env): Promise<Response> {
       quizQuestion: body.quizQuestion,
       quizAnswer: body.quizAnswer,
       deviceId: request.headers.get("x-device-id") || body.deviceId,
+      vipToken: request.headers.get("x-vip-token") || body.vipToken,
+      actorKey: `ip:${clientIp(request)}`,
     });
-    if (!created.ok) return json({ ok: false, error: created.error }, 400);
+    if (!created.ok) return json({ ok: false, error: created.error }, created.error === "duplicate" ? 409 : 400);
     return json({ ok: true, wish: created.wish, deleteToken: created.deleteToken, total: created.total });
   }
 
   if (url.pathname === "/api/trend" && request.method === "GET") {
     return json({ ok: true, ...((await wallStub(env).trend()) as object) });
+  }
+
+  if (url.pathname === "/api/highlights" && request.method === "GET") {
+    return json({ ok: true, ...(await wallStub(env).highlights()) });
   }
 
   if (url.pathname === "/api/vip" && request.method === "GET") {
@@ -132,6 +173,87 @@ async function handle(request: Request, env: Env): Promise<Response> {
     const redeemed = await wallStub(env).redeemCoupon(body, couponCodes(env));
     if (!redeemed.ok) return json({ ok: false, error: redeemed.error }, 400);
     return json({ ok: true, card: redeemed.card });
+  }
+
+  if (url.pathname === "/api/store/redeem" && request.method === "POST") {
+    if (!(await limit(env, request, "store-redeem", 8, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const body = await readJsonBody(request);
+    const redeemed = await wallStub(env).redeemStoreCode({
+      code: body.code,
+      wishId: body.wishId,
+      vipToken: body.vipToken,
+    });
+    if (!redeemed.ok) {
+      const status = redeemed.error === "wish_required" || redeemed.error === "not_found" ? 400 : 400;
+      return json({ ok: false, error: redeemed.error }, status);
+    }
+    return json({
+      ok: true,
+      perk: redeemed.perk,
+      wish: redeemed.wish,
+      vipToken: redeemed.vipToken,
+      pinsRemaining: redeemed.pinsRemaining,
+      message: redeemed.message,
+    });
+  }
+
+  if (url.pathname === "/api/store/vip" && request.method === "POST") {
+    if (!(await limit(env, request, "store-vip", 12, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const body = await readJsonBody(request);
+    const used = await wallStub(env).useVipPerk({
+      vipToken: request.headers.get("x-vip-token") || body.vipToken,
+      wishId: body.wishId,
+      action: body.action,
+    });
+    if (!used.ok) return json({ ok: false, error: used.error }, used.error === "not_found" ? 404 : 400);
+    return json({ ok: true, wish: used.wish, pinsRemaining: used.pinsRemaining });
+  }
+
+  if ((url.pathname === "/api/store/webhook" || url.pathname === "/api/webhooks/rmz") && request.method === "POST") {
+    if (!(await limit(env, request, "store-webhook", 40, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const payload = await readWebhookBody(request);
+    if (!payload) return json({ ok: false, error: "bad_body" }, 400);
+    const denied = await verifyWebhook(request, env, payload.raw);
+    if (denied) return denied;
+    const minted = await wallStub(env).handleStoreWebhook({
+      requestId: request.headers.get("x-rmz-request-id"),
+      body: payload.body,
+    });
+    if (!minted.ok) return json({ ok: false, error: minted.error }, 400);
+    return json(minted);
+  }
+
+  if (url.pathname === "/api/admin/codes" && request.method === "GET") {
+    const denied = await requireAdmin(request, env);
+    if (denied) return denied;
+    if (!(await limit(env, request, "admin", 30, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    return json({ ok: true, ...(await wallStub(env).listCodes(url.searchParams.get("perk"))) });
+  }
+
+  if (url.pathname === "/api/admin/codes" && request.method === "POST") {
+    const denied = await requireAdmin(request, env);
+    if (denied) return denied;
+    if (!(await limit(env, request, "admin", 20, 10 * 60_000))) return json({ ok: false, error: "rate_limited" }, 429);
+    const body = await readJsonBody(request);
+    const generated = await wallStub(env).generateCodes({
+      perk: body.perk,
+      count: body.count,
+      expiresAt: body.expiresAt,
+      expiresInDays: body.expiresInDays,
+      maxUses: body.maxUses,
+      source: "admin",
+    });
+    if (!generated.ok) return json({ ok: false, error: generated.error }, 400);
+    return json({ ok: true, perk: generated.perk, codes: generated.codes, expiresAt: generated.expiresAt });
+  }
+
+  if (url.pathname === "/api/admin/codes/revoke" && request.method === "POST") {
+    const denied = await requireAdmin(request, env);
+    if (denied) return denied;
+    const body = await readJsonBody(request);
+    const revoked = await wallStub(env).revokeCodes(body.codes);
+    if (!revoked.ok) return json({ ok: false, error: revoked.error }, 400);
+    return json({ ok: true, revoked: revoked.revoked });
   }
 
   if (url.pathname === "/api/support" && request.method === "POST") {
