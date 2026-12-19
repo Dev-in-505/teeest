@@ -72,8 +72,14 @@ describe("store helpers and smart category", () => {
     const links = storeLinksFromEnv({ STORE_URL: "https://maktoub.rmz.gg", STORE_PIN_URL: "https://maktoub.rmz.gg/pin" });
     expect(links.ready).toBe(true);
     expect(links.pin).toBe("https://maktoub.rmz.gg/pin");
-    expect(links.vip).toBe("https://maktoub.rmz.gg");
-    expect(storeLinksFromEnv({}).ready).toBe(false);
+    expect(links.vip).toBe("https://maktoub.rmz.gg/product/bak-mktob-vip-alshaml-6");
+    const defaults = storeLinksFromEnv({});
+    expect(defaults.ready).toBe(true);
+    expect(defaults.url).toBe("https://maktoub.rmz.gg");
+    expect(defaults.pin).toBe("https://maktoub.rmz.gg/product/tthbyt-alrsal-fy-alsdar-24-saaa-1");
+    expect(defaults.royal).toBe("https://maktoub.rmz.gg/product/albtak-almlky-almthhb-6");
+    expect(defaults.seal).toBe("https://maktoub.rmz.gg/product/khtm-altokyaa-almothk-1");
+    expect(defaults.vip).toBe("https://maktoub.rmz.gg/product/bak-mktob-vip-alshaml-6");
   });
 
   it("suggests Arabic and English categories from tone", () => {

@@ -58,7 +58,15 @@ export async function fetchConfig(): Promise<ConfigResponse> {
   const data = await parse<ConfigResponse>(await fetch("/api/config"));
   return {
     ...data,
-    store: data.store ?? { url: null, pin: null, royal: null, vip: null, seal: null, ready: false, platform: "rmz" },
+    store: data.store ?? {
+      url: "https://maktoub.rmz.gg",
+      pin: "https://maktoub.rmz.gg/product/tthbyt-alrsal-fy-alsdar-24-saaa-1",
+      royal: "https://maktoub.rmz.gg/product/albtak-almlky-almthhb-6",
+      vip: "https://maktoub.rmz.gg/product/bak-mktob-vip-alshaml-6",
+      seal: "https://maktoub.rmz.gg/product/khtm-altokyaa-almothk-1",
+      ready: true,
+      platform: "rmz",
+    },
   };
 }
 

@@ -10,7 +10,7 @@
     "isolatedModules": true,
     "verbatimModuleSyntax": true,
     "noUncheckedIndexedAccess": true,
-    "types": ["@cloudflare/vitest-plugin/types"]
+    "types": ["@cloudflare/vitest-plugin/types", "node"]
   },
   "include": ["tests/**/*.ts", "src/shared/**/*.ts", "src/worker/**/*.ts", "worker-configuration.d.ts"]
 }

@@ -93,6 +93,7 @@ const state = {
   filteredTotal: 0,
   loading: false,
   searched: false,
+  resultsSettled: false,
   opened: new Set<string>(),
   duaIndex: 0,
   sentShare: "",
@@ -309,6 +310,7 @@ async function searchLetters(): Promise<void> {
   if (!recipient) return;
   state.searched = true;
   state.loading = true;
+  state.resultsSettled = false;
   state.opened.clear();
   const params = new URLSearchParams();
   params.set("to", recipient.replace(/^@+/, ""));
@@ -484,18 +486,28 @@ function renderHeroEnvelope(): HTMLElement {
   const stamp = el("div", "stamp", state.lang === "ar" ? "بريد مَكتوب • ١٤٤٨ هـ" : "Maktoub Post • 1448 AH");
   const botanical = el("div", "botanical");
   botanical.append(botanicalArt());
-  envelope.append(postcard, el("div", "envelope-back"), el("div", "envelope-front"), el("div", "envelope-flap"), el("div", "wax-seal", "م"), stamp, botanical);
+  const wax = el("div", "wax-seal", "م");
+  wax.append(el("span", "wax-sheen"));
+  envelope.append(postcard, el("div", "envelope-back"), el("div", "envelope-front"), el("div", "envelope-flap"), wax, stamp, botanical);
   stage.append(envelope);
   stage.addEventListener("click", () => go("/write"));
-  stage.addEventListener("mousemove", (event) => {
-    const rect = stage.getBoundingClientRect();
-    const x = (event.clientX - rect.left) / rect.width - 0.5;
-    const y = (event.clientY - rect.top) / rect.height - 0.5;
-    envelope.style.transform = `rotate(${-2 + x * 6}deg) translateY(-6px) rotateX(${(-y * 8).toFixed(2)}deg) rotateY(${(x * 10).toFixed(2)}deg)`;
-  });
-  stage.addEventListener("mouseleave", () => {
-    envelope.style.transform = "";
-  });
+  const finePointer = window.matchMedia("(hover: hover) and (pointer: fine)").matches;
+  const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (finePointer && !reduceMotion) {
+    stage.addEventListener("mousemove", (event) => {
+      const rect = stage.getBoundingClientRect();
+      const x = (event.clientX - rect.left) / rect.width - 0.5;
+      const y = (event.clientY - rect.top) / rect.height - 0.5;
+      envelope.style.transform = `rotate(${-2 + x * 6}deg) translateY(-6px) rotateX(${(-y * 8).toFixed(2)}deg) rotateY(${(x * 10).toFixed(2)}deg)`;
+    });
+    stage.addEventListener("mouseleave", () => {
+      envelope.style.transform = "";
+    });
+  }
+  stage.addEventListener("pointerdown", () => stage.classList.add("is-pressed"));
+  stage.addEventListener("pointerup", () => stage.classList.remove("is-pressed"));
+  stage.addEventListener("pointercancel", () => stage.classList.remove("is-pressed"));
+  stage.addEventListener("pointerleave", () => stage.classList.remove("is-pressed"));
   return stage;
 }
 
@@ -624,11 +636,13 @@ function renderLetterResults(): HTMLElement {
     box.append(empty);
     return box;
   }
+  if (!state.resultsSettled) box.classList.add("animate-in");
   state.wishes.forEach((wish, index) => {
     const card = renderLetterEnvelope(wish);
     card.style.animationDelay = `${index * 70}ms`;
     box.append(card);
   });
+  state.resultsSettled = true;
   return box;
 }
 
@@ -636,18 +650,24 @@ function renderLetterEnvelope(wish: PublicWish): HTMLElement {
   const copy = t(state.lang);
   const open = state.opened.has(wish.id);
   const wrap = el("article", `letter-envelope${open ? " open" : ""}`);
+  wrap.dataset.wishId = wish.id;
   const pack = el("div", "letter-pack");
-  pack.append(el("div", "letter-flap"), el("div", "letter-seal"));
+  const pocket = el("div", "letter-pocket");
+  const sheet = el("div", `letter-sheet${wish.isRoyal || wish.vipBadge ? " royal vip" : ""}${wish.sealStyle ? " seal" : ""}`);
+  applyLuxuryShimmer(wish, sheet, open);
+  sheet.append(renderLetterBody(wish));
+  pocket.append(sheet);
+  const front = el("div", "letter-front");
+  const seal = el("div", "letter-seal");
+  seal.append(el("span", "wax-sheen"));
   const preview = el("button", "letter-preview", copy.openLetter);
   preview.type = "button";
   preview.setAttribute("aria-label", copy.openLetter);
   preview.addEventListener("click", () => {
     openLetter(wish);
   });
-  const sheet = el("div", `letter-sheet${wish.isRoyal || wish.vipBadge ? " royal vip" : ""}${wish.sealStyle ? " seal" : ""}`);
-  applyLuxuryShimmer(wish, sheet, open);
-  sheet.append(renderLetterBody(wish));
-  pack.append(preview, sheet);
+  front.append(el("div", "letter-flap"), seal, preview);
+  pack.append(pocket, front);
   wrap.append(pack);
   wrap.addEventListener("click", (event) => {
     if ((event.target as HTMLElement).closest("button, a, textarea, input")) return;
@@ -916,9 +936,29 @@ function field(placeholder: string, value: string, onInput: (value: string) => v
   return input;
 }
 
+function prefersReducedMotion(): boolean {
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
 function openLetter(wish: PublicWish): void {
+  if (state.opened.has(wish.id)) return;
   state.opened.add(wish.id);
-  render();
+  const card = document.querySelector<HTMLElement>(`.letter-envelope[data-wish-id="${CSS.escape(wish.id)}"]`);
+  if (!card) {
+    render();
+    return;
+  }
+  const sheet = card.querySelector<HTMLElement>(".letter-sheet");
+  if (sheet) applyLuxuryShimmer(wish, sheet, true);
+  if (prefersReducedMotion()) {
+    card.classList.add("open");
+    return;
+  }
+  card.classList.add("opening");
+  window.setTimeout(() => {
+    card.classList.remove("opening");
+    card.classList.add("open");
+  }, 920);
 }
 
 function applyLuxuryShimmer(wish: PublicWish, node: HTMLElement, visible: boolean): void {
@@ -1312,9 +1352,10 @@ function renderFooter(): HTMLElement {
   const img = el("img");
   img.src = "/developer.jpg";
   img.alt = state.lang === "ar" ? "ابو قحط" : "Abu Qaht";
-  img.width = 56;
-  img.height = 56;
-  const text = el("div");
+  img.width = 64;
+  img.height = 64;
+  img.decoding = "async";
+  const text = el("div", "footer-copy");
   text.append(el("div", "credit", copy.credit));
   const links = el("div", "foot-links");
   for (const [label, path] of [
@@ -1329,6 +1370,7 @@ function renderFooter(): HTMLElement {
     links.append(btn);
   }
   text.append(links);
+  const actions = el("div", "footer-actions");
   const follow = el("a", "solid", copy.follow);
   follow.href = "https://x.com/plhkla?s=11";
   follow.target = "_blank";
@@ -1336,7 +1378,8 @@ function renderFooter(): HTMLElement {
   const support = el("button", "outline", copy.support);
   support.type = "button";
   support.addEventListener("click", () => document.getElementById("support-modal")?.classList.add("open"));
-  footer.append(img, text, follow, support);
+  actions.append(follow, support);
+  footer.append(img, text, actions);
   return footer;
 }
 
@@ -1491,8 +1534,7 @@ function renderVipModal(): HTMLElement {
   close.type = "button";
   close.addEventListener("click", () => closeStoreModal());
   head.append(close);
-  card.append(head, el("p", "hint", copy.storeHint));
-  if (!storeConfig().ready) card.append(el("p", "hint", copy.storeReady));
+  card.append(head, el("p", "hint", copy.storeHint), renderStoreSteps());
   card.append(renderStoreCatalog(true), renderRedeemBox());
   const coupon = field(copy.couponPlaceholder, state.coupon, (value) => (state.coupon = value));
   const check = el("button", "outline", copy.checkCoupon);
@@ -1536,16 +1578,45 @@ function renderVipModal(): HTMLElement {
 }
 
 function storeConfig() {
-  return state.config?.store ?? { url: null, pin: null, royal: null, vip: null, seal: null, ready: false, platform: "rmz" as const };
+  return (
+    state.config?.store ?? {
+      url: "https://maktoub.rmz.gg",
+      pin: "https://maktoub.rmz.gg/product/tthbyt-alrsal-fy-alsdar-24-saaa-1",
+      royal: "https://maktoub.rmz.gg/product/albtak-almlky-almthhb-6",
+      vip: "https://maktoub.rmz.gg/product/bak-mktob-vip-alshaml-6",
+      seal: "https://maktoub.rmz.gg/product/khtm-altokyaa-almothk-1",
+      ready: true,
+      platform: "rmz" as const,
+    }
+  );
+}
+
+function renderStoreSteps(): HTMLElement {
+  const copy = t(state.lang);
+  const wrap = el("div", "store-steps");
+  wrap.append(el("p", "store-steps-line", copy.storeSteps));
+  const list = el("ol", "store-step-list");
+  [copy.storeStep1, copy.storeStep2, copy.storeStep3].forEach((label, index) => {
+    const item = el("li", "store-step");
+    item.append(el("span", "store-step-num", localeDigits(index + 1)), el("span", "", label));
+    list.append(item);
+  });
+  wrap.append(list);
+  return wrap;
 }
 
 function renderStoreCatalog(compact = false): HTMLElement {
   const copy = t(state.lang);
   const store = storeConfig();
-  const wrap = el("div", compact ? "store-grid" : "store-grid");
+  const wrap = el("div", compact ? "store-grid compact" : "store-grid");
   for (const product of STORE_PRODUCTS) {
-    const card = el("article", "store-card");
-    card.append(el("h3", "", `${product.icon} ${state.lang === "ar" ? product.nameAr : product.nameEn}`));
+    const card = el("article", `store-card${product.perk === "vip" ? " featured" : ""}`);
+    const top = el("div", "store-card-top");
+    top.append(el("span", "store-badge", state.lang === "ar" ? product.badgeAr : product.badgeEn));
+    const price = el("strong", "store-price");
+    price.append(document.createTextNode(`${localeDigits(product.priceSar)} `), el("span", "", copy.storePrice));
+    top.append(price);
+    card.append(top, el("h3", "", `${product.icon} ${state.lang === "ar" ? product.nameAr : product.nameEn}`));
     card.append(el("p", "hint", state.lang === "ar" ? product.blurbAr : product.blurbEn));
     const href = perkBuyUrl(store, product.perk);
     if (href && safeHref(href)) {
@@ -1567,7 +1638,7 @@ function renderRedeemBox(): HTMLElement {
   if (isVip()) box.append(el("p", "hint", copy.vipActive));
   if (state.redeemWishId) box.append(el("p", "hint", copy.redeemForLetter));
   const input = field(copy.redeemPlaceholder, state.redeemCode, (value) => (state.redeemCode = value));
-  const wish = field(copy.redeemNeedWish, state.redeemWishId, (value) => (state.redeemWishId = value));
+  const wish = field(copy.redeemWishPlaceholder, state.redeemWishId, (value) => (state.redeemWishId = value));
   const goBtn = el("button", "solid", copy.redeemAction);
   goBtn.type = "button";
   goBtn.addEventListener("click", async () => {
@@ -1583,16 +1654,15 @@ function renderRedeemBox(): HTMLElement {
       toast(errorMessage(error));
     }
   });
-  box.append(input, wish, goBtn);
+  box.append(el("p", "hint", copy.redeemNeedWish), input, wish, goBtn);
   return box;
 }
 
 function renderStorePage(): HTMLElement {
   const copy = t(state.lang);
-  const page = el("section", "page-card");
-  page.append(el("h1", "", copy.storeTitle), el("p", "hint", copy.storeHint));
-  if (!storeConfig().ready) page.append(el("p", "hint", copy.storeReady));
-  page.append(renderStoreCatalog(), renderRedeemBox());
+  const page = el("section", "page-card store-page");
+  page.append(el("p", "store-kicker", copy.homeKicker), el("h1", "", copy.storeTitle), el("p", "hint", copy.storeHint));
+  page.append(renderStoreSteps(), renderStoreCatalog(), renderRedeemBox());
   return page;
 }
 

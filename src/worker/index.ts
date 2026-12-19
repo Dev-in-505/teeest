@@ -5,7 +5,14 @@ import { HASH_DOMAINS, domainHash, hmacSha256Hex, readAdminSession, secretsMatch
 import type { Env } from "./env";
 import { AccountHub, GameRoom, Matchmaker } from "./legacy";
 import { applyCors, applySecurityHeaders, clientIp, csrfRejected, isolateRateLimit } from "./security";
-import { htmlDocumentResponse, isHtmlDocumentPath, isSeoFilePath, seoFileResponse } from "./seo";
+import {
+  googleVerificationResponse,
+  htmlDocumentResponse,
+  isGoogleVerificationPath,
+  isHtmlDocumentPath,
+  isSeoFilePath,
+  seoFileResponse,
+} from "./seo";
 import {
   ADMIN_COOKIE,
   ADMIN_SESSION_TTL_SEC,
@@ -160,6 +167,10 @@ async function handle(request: Request, env: Env): Promise<Response> {
 
   if ((request.method === "GET" || request.method === "HEAD") && isSeoFilePath(url.pathname)) {
     return seoFileResponse(url.pathname, request.method);
+  }
+
+  if ((request.method === "GET" || request.method === "HEAD") && isGoogleVerificationPath(url.pathname)) {
+    return googleVerificationResponse(request.method);
   }
 
   if (url.pathname === "/api/health") {
@@ -342,7 +353,7 @@ async function handle(request: Request, env: Env): Promise<Response> {
 
   if (url.pathname === "/api/admin/session" && request.method === "GET") {
     const secret = configuredSecret(env.ADMIN_SECRET);
-    if (!secret) return json({ ok: false, error: "admin_unconfigured" }, 503);
+    if (!secret) return json({ ok: true, authenticated: false });
     const provided = adminCredential(request);
     const cookie = parseCookie(request.headers.get("cookie"), ADMIN_COOKIE);
     if (!provided && !cookie) return json({ ok: true, authenticated: false });
