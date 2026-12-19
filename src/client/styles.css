@@ -387,6 +387,8 @@ html[data-theme="dark"] .letter-flap { background: linear-gradient(180deg, #2234
 }
 .letter-sheet {
   display: none;
+  position: relative;
+  overflow: hidden;
   padding: 18px 18px 16px;
   background: var(--card-strong);
 }
@@ -404,8 +406,29 @@ html[data-theme="dark"] .letter-flap { background: linear-gradient(180deg, #2234
   from { opacity: 0; transform: translateY(12px) scaleY(0.92); }
   to { opacity: 1; transform: none; }
 }
-.letter-sheet.royal, .letter-sheet.vip {
+.letter-sheet.royal, .letter-sheet.vip, .wish-card.royal-card, .wish-card.vip-card, .wish-card.seal-card {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--gold) 55%, transparent);
+}
+.letter-sheet.gold-shimmer::after,
+.wish-card.gold-shimmer::after {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(105deg, transparent 28%, rgba(243, 215, 154, 0.08) 42%, rgba(212, 168, 87, 0.42) 50%, rgba(243, 215, 154, 0.08) 58%, transparent 72%);
+  transform: translateX(-120%);
+  animation: goldSweep 0.95s var(--ease) both;
+}
+@keyframes goldSweep {
+  from { transform: translateX(-120%); }
+  to { transform: translateX(120%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .letter-sheet.gold-shimmer::after,
+  .wish-card.gold-shimmer::after {
+    animation: none;
+    opacity: 0;
+  }
 }
 .wish-text {
   font-family: "Amiri", "Noto Naskh Arabic", serif;
@@ -642,7 +665,7 @@ textarea:focus, input:focus, select:focus { border-color: color-mix(in srgb, var
   margin-top: 18px;
 }
 .wish-card { padding: 22px; position: relative; overflow: hidden; }
-.wish-card.pinned, .wish-card.royal-card {
+.wish-card.pinned, .wish-card.royal-card, .wish-card.vip-card, .wish-card.seal-card {
   border-color: color-mix(in srgb, var(--gold) 62%, var(--line));
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--gold) 28%, transparent), var(--shadow);
 }
@@ -704,6 +727,35 @@ textarea:focus, input:focus, select:focus { border-color: color-mix(in srgb, var
 .modal-card { width: min(560px, 100%); padding: 22px; max-height: min(88dvh, 820px); overflow: auto; }
 .modal-card.wide { width: min(680px, 100%); }
 .modal-card h3 { margin-top: 0; }
+.share-modal .modal-card {
+  background:
+    linear-gradient(#fffdf8, #faf7f2),
+    radial-gradient(rgba(15, 76, 92, 0.08) 1px, transparent 1px);
+  background-size: auto, 18px 18px;
+  border-color: color-mix(in srgb, var(--gold) 28%, var(--line));
+}
+.share-section {
+  display: grid;
+  gap: 10px;
+  padding: 14px 0 4px;
+  border-top: 1px solid var(--line);
+}
+.share-section:first-of-type { border-top: 0; padding-top: 4px; }
+.share-section h4 { margin: 0; color: var(--emerald); font-size: 1.05rem; }
+.bio-link-preview {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: var(--bg-2);
+  color: var(--emerald);
+  font-size: 0.88rem;
+  line-height: 1.6;
+  direction: ltr;
+  text-align: left;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.share-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .pay-list { display: grid; gap: 8px; margin: 12px 0; }
 .pay-list a, .pay-list span {
   display: block;
